@@ -34,9 +34,28 @@ pub(crate) fn cover_reuse_stats() -> [u64; 2] {
 }
 // Sized IA and indirect input spans can use a smaller window without
 // changing the ABI for unsized root views, descriptors or GPU writes.
+fn compact_input_policy(override_value: Option<&str>, discrete: bool) -> bool {
+    match override_value {
+        Some("1") => true,
+        Some(_) => false,
+        None => discrete,
+    }
+}
 pub(super) fn compact_input_windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SCARLETT_COMPACT_INPUT_WINDOWS").is_some_and(|v| v == "1"))
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let value = OVERRIDE.get_or_init(|| std::env::var("SCARLETT_COMPACT_INPUT_WINDOWS").ok());
+    // Hardware-dependent policy is resolved after adapter initialization.
+    // find_any callers are only sized IA/indirect read inputs; descriptor
+    // and unsized root identities continue to use their existing windows.
+    compact_input_policy(value.as_deref(),
+        crate::resource::pc_native_profile::unified_memory() == Some(false))
+}
+#[test]
+fn compact_input_policy_preserves_explicit_and_legacy_behavior() {
+    assert!(compact_input_policy(None,true));
+    assert!(!compact_input_policy(None,false));
+    assert!(!compact_input_policy(Some("0"),true));
+    assert!(compact_input_policy(Some("1"),false));
 }
 pub(super) const INPUT_GRID: u64 = 256 << 10;
 pub(super) static COMPACT_INPUT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];

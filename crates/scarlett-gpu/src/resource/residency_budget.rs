@@ -13,6 +13,92 @@ pub(super) fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Native world entry needs a reserve for allocations which do not exist
+/// during the streaming/menu phase. Use the actual LOCAL budget, not the
+/// console's unified-memory model, and do not count free slices of already
+/// resident heaps as additional DXGI headroom. Pass 53 exceeded the
+/// previous 4 GiB envelope during the first world frame; use a 5 GiB
+/// envelope plus a distinct buffer/scratch margin, scaled to the adapter.
+#[cfg(windows)]
+fn native_prefetch_reserve(budget: u64, targets: u64, target_envelope: u64) -> (u64, u64) {
+    let targets_pending = target_envelope.min(budget / 2).saturating_sub(targets);
+    // Buffers, geometry scratch and driver growth continue after the target
+    // envelope has been allocated. Leave at least a proportional margin.
+    let buffers = (budget / 10).min(1280 << 20);
+    (targets_pending, buffers)
+}
+
+#[cfg(windows)]
+fn native_projected_usage(budget: u64, used: u64, targets: u64, envelope: u64) -> u64 {
+    let (pending, buffers) = native_prefetch_reserve(budget, targets, envelope);
+    used.saturating_add(pending).saturating_add(buffers)
+}
+
+/// Shared with idle eviction and pool maintenance. This is a conservative
+/// admission projection, never a claim that those future bytes are resident.
+#[cfg(windows)]
+pub(crate) fn native_texture_pressure_usage(budget: u64, used: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::resource::pc_native_profile::unified_memory() != Some(false) { return None; }
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    static ENVELOPE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let envelope = *ENVELOPE.get_or_init(|| {
+        std::env::var("SCARLETT_CARD_ROOM_FOR_TARGETS_MB").ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            // A user limit can increase the reserve, but never defeat native
+            // prefetch safety. Required allocations remain on the old path.
+            .map_or(5120, |mb| mb.clamp(5120,8192)) << 20
+    });
+    Some(native_projected_usage(budget,used,targets,envelope))
+}
+
+#[cfg(windows)]
+fn native_prefetch_room(budget: u64, projected: u64, percent: u64) -> bool {
+    budget != 0 && projected < budget / 100 * percent.min(90)
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn native_prefetch_protects_world_entry_and_releases_consumed_reserve() {
+    const M:u64=1<<20;
+    // Last run: 7469 MiB was already local before scene entry; 10338 MiB
+    // budget, then a 3+ GiB mandatory burst. Never keep admitting here.
+    let budget=10338*M;
+    let used=7469*M;
+    let projected=native_projected_usage(budget,used,650*M,4096*M);
+    assert!(!native_prefetch_room(budget,projected,90));
+    assert!(!native_prefetch_room(budget,projected,97));
+    let before=native_projected_usage(budget,4500*M,650*M,4096*M);
+    assert!(native_prefetch_room(budget,before,90));
+    let after=native_projected_usage(budget,6500*M,2650*M,4096*M);
+    assert_eq!(before,after,"targets consume the earmarked reserve, not a second reservation");
+    let full=native_projected_usage(budget,7900*M,4096*M,4096*M);
+    assert!(native_prefetch_room(budget,full,90));
+    assert!(!native_prefetch_room(budget,native_projected_usage(budget,10000*M,4096*M,4096*M),90));
+    assert!(!native_prefetch_room(0,0,90));
+    assert!(!native_prefetch_room(budget,u64::MAX,90));
+    let (pending,buffers)=native_prefetch_reserve(4096*M,0,4096*M);
+    assert_eq!((pending,buffers),(2048*M,(4096*M)/10));
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn pass53_world_burst_keeps_a_distinct_native_reserve() {
+    const M:u64=1<<20;
+    // 6,723 MiB resident before world entry, 10,715 MiB by the first
+    // heavy present; more allocations followed. Stop speculative fills
+    // well before that point, without shrinking or refusing required RTs.
+    let budget=10338*M;
+    let envelope=5120*M;
+    let before=native_projected_usage(budget,6723*M,650*M,envelope);
+    assert!(!native_prefetch_room(budget,before,90));
+    let safe=native_projected_usage(budget,3500*M,650*M,envelope);
+    assert!(native_prefetch_room(budget,safe,90));
+    assert_eq!(native_projected_usage(budget,4500*M,1650*M,envelope),safe);
+    // Retain a scratch/buffer margin after the target reserve is consumed.
+    assert!(!native_prefetch_room(budget,native_projected_usage(budget,8500*M,envelope,envelope),90));
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -32,6 +118,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if crate::resource::pc_native_profile::unified_memory() == Some(false) {
+        let Some([budget, used, ..]) = memory else { return false; };
+        let Some(projected) = native_texture_pressure_usage(budget, used) else { return false; };
+        let room = native_prefetch_room(budget,projected,room_percent());
+        static BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if BLOCKED.swap(!room,Relaxed) != !room {
+            tracing::info!(budget,usage=used,projected_usage=projected,room,
+                "native world-entry texture headroom changed");
+        }
+        // Neither the unconditional legacy texture floor nor an explicit
+        // texture MB setting can override the native reserve.
+        return room && limit.is_none_or(|limit| filled < limit);
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }

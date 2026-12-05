@@ -1,9 +1,26 @@
 //! GPU queue depth, host-memory pressure and command-close admission.
 use super::*;
 
+fn native_pressure_default(value: Option<&str>, discrete: bool) -> bool {
+    match value {
+        Some("1") => true,
+        Some(_) => false,
+        None => discrete,
+    }
+}
 pub(crate) fn adaptive_submit_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SCARLETT_ADAPTIVE_SUBMIT").is_some_and(|v| v == "1"))
+    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let value = OVERRIDE.get_or_init(|| std::env::var("SCARLETT_ADAPTIVE_SUBMIT").ok());
+    // Resolve hardware-dependent defaults at use time, not before adapter init.
+    native_pressure_default(value.as_deref(),
+        crate::resource::pc_native_profile::unified_memory() == Some(false))
+}
+#[test]
+fn native_pressure_defaults_preserve_explicit_overrides() {
+    assert!(native_pressure_default(None, true));
+    assert!(!native_pressure_default(None, false));
+    assert!(!native_pressure_default(Some("0"), true));
+    assert!(native_pressure_default(Some("1"), false));
 }
 // 0 normal, 1 pressure, 2 critical. A recent OOM overrides stale samples.
 fn pressure_level(tight: bool, headroom: u64, oom: bool, commit: bool) -> u8 {
@@ -101,8 +118,10 @@ fn gpu_flight_queue_pressure_uses_depth_age_and_hysteresis() {
 static PHYSICAL_SUBMIT_LEVEL: AtomicU64 = AtomicU64::new(0);
 static NEXT_PHYSICAL_TRIM: AtomicU64 = AtomicU64::new(0);
 fn physical_submit_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SCARLETT_PHYSICAL_SUBMIT").is_some_and(|v| v == "1"))
+    static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let value = OVERRIDE.get_or_init(|| std::env::var("SCARLETT_PHYSICAL_SUBMIT").ok());
+    native_pressure_default(value.as_deref(),
+        crate::resource::pc_native_profile::unified_memory() == Some(false))
 }
 fn physical_submit_level(old: u64, free: u64) -> u64 {
     if free == u64::MAX {

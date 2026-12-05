@@ -151,6 +151,83 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept>
     make_twinned(view, at, None)
 }
 
+/// Bindless constants in the native metadata ABI are bounded RAW SRVs
+/// of the original allocation. A D3D12 CBV's 256-byte alignment would
+/// reject many title addresses; no aligned copy or guessed address is
+/// needed. Table CBVs still use constant_at/scratch and the real CBV ABI.
+pub(super) fn make_guest_view(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    extent: &mut [u32; 2],
+) -> Option<Kept> {
+    if crate::resource::pc_native_profile::enabled()
+        && scarlett_shader::emit::native_view_extents()
+        && let &View::Constant(address, size) = view
+    {
+        *extent = [0; 2];
+        if size == 0 || address == 0 {
+            // An unbacked CBV is an explicit null RAW view in this ABI.
+            null_buffer_view(at);
+            return Some(None);
+        }
+        if !super::buffer_view_factory::native_view_address(address, u64::from(size)) {
+            constant_publication_refused(address, size, "invalid_address");
+            return None;
+        }
+        let len = u64::from(size.min(64 << 10));
+        // The size in a title CBV is a logical byte count, not the
+        // physical RAW descriptor size. For example, 3453 bytes has a
+        // one-byte final dword. The extent stays 3453 and the shader
+        // checks its full requested access before reading. Only the
+        // native descriptor's physical end is rounded, inside its owner.
+        let shadow = crate::shadow::find(address, u64::from(size))
+            .or_else(|| { constant_publication_refused(address,size,"backing"); None })?;
+        let span = shadow.native_span(address, len)
+            .or_else(|| { constant_publication_refused(address,size,"native_span"); None })?;
+        let window = constant_raw_window(span.offset,len,shadow.width())
+            .or_else(|| { constant_publication_refused(address,size,"physical_window"); None })?;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: window.first_dword, NumElements: window.dwords,
+                    StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe { host()?.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at); }
+        *extent = [(span.offset % 16) as u32, len as u32];
+        return Some(Some(shadow.buffer.clone()));
+    }
+    make_twinned_extent(view, at, twin, extent)
+}
+
+fn constant_raw_window(offset:u64,len:u64,width:u64)->Option<RawViewWindow>{
+    // Scalar constant loads are dword-aligned in the shader. Do not
+    // manufacture unaligned reads or expose bytes after the logical end.
+    offset.is_multiple_of(4).then(||RawViewWindow::plan(offset,len,width)).flatten()
+}
+fn constant_publication_refused(address:u64,size:u32,reason:&'static str){
+    static COUNT:AtomicU64=AtomicU64::new(0);
+    let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+    if count.is_power_of_two(){
+        tracing::warn!(address=format_args!("{address:#x}"),size,reason,count,"native constant descriptor rejected");
+    }
+}
+#[cfg(test)]
+#[test]
+fn odd_constant_extent_is_exact_and_physical_tail_is_bounded(){
+    let w=constant_raw_window(4,3453,4096).unwrap();
+    assert_eq!(w.logical_bytes,3453);
+    assert_eq!(w.byte_bias,4);
+    assert_eq!(u64::from(w.dwords)*4,3460);
+    assert!(constant_raw_window(4,3453,3457).is_none());
+    assert!(constant_raw_window(3,3453,4096).is_none());
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -172,12 +249,26 @@ pub(super) fn make_twinned_extent(
     *extent = [0; 2];
     let host = host()?;
     let device = &host.device;
+    if let Some(empty) = empty_placed_view(view) {
+        return make_twinned_extent(&empty, at, twin, extent);
+    }
+    if explicit_null_buffer(view) {
+        return make_explicit_null_buffer(view, at, twin, extent);
+    }
+    if explicit_null_texture(view) {
+        return make_explicit_null_texture(view, at);
+    }
     match view {
         &View::Constant(address, size) => {
-            if size == 0 {
+            let native = crate::resource::pc_native_profile::enabled();
+            if size == 0 || (native && address == 0) {
                 null_for(&View::Constant(0,0),at);
                 if let Some(twin) = twin { null_for(&View::Constant(0,0),twin); }
                 return Some(None);
+            }
+            if native && !super::buffer_view_factory::native_view_address(address, u64::from(size)) {
+                constant_publication_refused(address, size, "invalid_address");
+                return None;
             }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.checked_gpu_range(address, u64::from(size.min(64 << 10)))?;

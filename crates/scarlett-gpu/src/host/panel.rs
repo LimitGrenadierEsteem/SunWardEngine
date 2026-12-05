@@ -1,5 +1,6 @@
 //! F1 performance monitor with independent native window.
 mod canvas;
+mod cpu;
 mod external;
 mod native;
 mod presentation;
@@ -88,8 +89,6 @@ pub(crate) fn message_toggle() {
         toggle();
     }
 }
-#[cfg(test)]
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -115,6 +114,15 @@ fn shown() -> &'static AtomicBool {
 
 pub(crate) fn toggle() {
     shown().fetch_xor(true, Ordering::Relaxed);
+}
+
+fn cycle_view() {
+    // Keep dock bits and any future flags intact, even if SDK configuration
+    // is published concurrently. The keyboard selection is session-local.
+    let _ = DISPLAY_OPTIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+        let options = presentation::Options::from_raw(raw & 0xff, raw >> 8)?;
+        Some((raw & !0xff) | options.detail.next() as u32)
+    });
 }
 
 struct History {
@@ -185,17 +193,14 @@ struct Counters {
     dispatch: u64,
     submit: u64,
     record: u64,
-    cpu: u64,
 }
 impl Counters {
     fn now() -> Self {
-        let (user, kernel) = crate::copystat::process_times();
         Self {
             draw: crate::draw::drawn(),
             dispatch: crate::draw::dispatched(),
             submit: super::worked(),
             record: crate::copystat::recorded_ns(),
-            cpu: user + kernel,
         }
     }
 }
@@ -239,16 +244,19 @@ mod tests {
             history.push(10.0 + (i % 40) as f32);
         }
         let mut canvas = canvas::Canvas::new(1).unwrap();
-        let cpu = VecDeque::from(vec![45.0; 32]);
-        let pixels = canvas.render(&canvas::Readings::default(), &history.graph(), &cpu);
+        let mut r = canvas::Readings::default();
+        r.cpu_details.game_history = vec![45.0; 60];
+        r.cpu_details.system_history = vec![70.0; 60];
+        let pixels = canvas.render(&r, &history.graph());
         let width = canvas::WIDTH as usize;
         let has = |x: usize, y: usize, w: usize, h: usize, color: u32| {
             (y..y + h)
                 .any(|row| (x..x + w).any(|col| pixels[row * width + col] & 0x00ff_ffff == color))
         };
-        assert!(has(14, 198, 140, 48, 0x66d995), "FPS trace missing");
-        assert!(has(166, 198, 140, 48, 0x77b7eb), "frame-time trace missing");
-        assert!(has(14, 286, 292, 18, 0x66d995), "CPU chart missing");
+        assert!(has(14, 144, 140, 48, 0x66d995), "FPS trace missing");
+        assert!(has(166, 144, 140, 48, 0x77b7eb), "frame-time trace missing");
+        assert!(has(14, 409, 140, 38, 0x77daca), "Game CPU chart missing");
+        assert!(has(166, 409, 140, 38, 0x77b7eb), "System CPU chart missing");
     }
 
     #[test]
@@ -257,7 +265,6 @@ mod tests {
         let pixels = canvas.render(
             &canvas::Readings::default(),
             &History::new().graph(),
-            &VecDeque::new(),
         );
         assert_eq!(pixels.len(), (canvas::WIDTH * canvas::HEIGHT) as usize);
         assert_eq!(pixels[0] & 0x00ff_ffff, 0x111318);

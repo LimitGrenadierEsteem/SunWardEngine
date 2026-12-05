@@ -569,6 +569,30 @@ struct Physical {
 }
 
 impl Physical {
+    /// Compare the canonical Windows section and physical offset, not a
+    /// CPU address token or a GPU virtual address. A repeated mapping of
+    /// the identical live pages needs no placeholder or GPU epoch change.
+    /// Caller holds REMAP_SERIAL, and all views in this registry have been
+    /// successfully committed by show().
+    fn matches_run(&self, base: usize, len: usize, wanted: &Slice) -> bool {
+        let Some(end) = base.checked_add(len) else { return false; };
+        if len == 0 || !mapping_span(base, len) { return false; }
+        let mut at = base;
+        while at < end {
+            let Some((&start, (size, present))) = self.views.range(..=at).next_back()
+                else { return false; };
+            let Some(view_end) = start.checked_add(*size).filter(|&v| v > at)
+                else { return false; };
+            if !Arc::ptr_eq(&present.section, &wanted.section)
+                || present.index.checked_add((at - start) / PAGE)
+                    != wanted.index.checked_add((at - base) / PAGE) {
+                return false;
+            }
+            at = view_end.min(end);
+        }
+        true
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1061,6 +1085,20 @@ pub extern "system" fn PcMapPhysicalPages(
         tracing::warn!(page,"PcMapPhysicalPages: unknown page; destination unchanged");
         return std::ptr::null_mut();
     }
+    // Fast path: all source IDs were validated and each destination
+    // already exposes the identical section range. Do not enter the GPU
+    // mapping writer or remove its guards/copies on an unchanged mapping.
+    if lean() && let Some((runs, _)) = &plan {
+        let unchanged = {
+            let state = physical();
+            runs.iter().all(|(i, count, slice)|
+                state.matches_run(base + i * PAGE, count * PAGE, slice))
+        };
+        if unchanged {
+            note_native_mapping_reuse(n);
+            return address;
+        }
+    }
     let _changing = {
         scarlett_core::profile_scope!("remapping_gate", 0);
         scarlett_gpu::title_memory_remapping()
@@ -1164,8 +1202,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(*to,slice.clone()));
             at+=1;
         }
-        let _changing=scarlett_gpu::title_memory_remapping();
-        if !change(&mut physical(),ops) {return false;}
+        if !apply_mapping_batch(ops) {return false;}
     }
     true
 }
@@ -1201,11 +1238,44 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             ops.push(Op::new(*to,slice.clone()));
             at+=1;
         }
-        let _changing=scarlett_gpu::title_memory_remapping();
-        if !change(&mut physical(),ops) {return false;}
+        if !apply_mapping_batch(ops) {return false;}
     }
     true
 }
+// Shared native Windows mapping path for scatter and ordered alias batches.
+ // Evaluate each batch after the preceding one has completed: later requests
+ // for the same address may intentionally refer to a different owner.
+static REUSED_MAPPING_PAGES: AtomicU64 = AtomicU64::new(0);
+static REUSED_MAPPING_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+fn note_native_mapping_reuse(pages: usize) {
+    if pages == 0 { return; }
+    let pages = REUSED_MAPPING_PAGES.fetch_add(pages as u64, Ordering::Relaxed) + pages as u64;
+    let batches = REUSED_MAPPING_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if batches.is_power_of_two() {
+        tracing::info!(pages, batches, bytes = pages.saturating_mul(PAGE as u64),
+            "PC native mapping reuse; no host remap or GPU invalidation");
+    }
+}
+
+/// Caller holds REMAP_SERIAL, and there are no repeated destinations in ops.
+/// Only a proven same owner is removed; explicit unmaps and missing/changed
+/// mappings retain the existing failure handling and GPU lifetime contract.
+fn apply_mapping_batch(mut ops: Vec<Op>) -> bool {
+    if lean() {
+        let before = ops.len();
+        {
+            let state = physical();
+            ops.retain(|op| !op.slice.as_ref().is_some_and(|slice|
+                state.matches_run(op.at, PAGE, slice)));
+        }
+        note_native_mapping_reuse(before - ops.len());
+    }
+    if ops.is_empty() { return true; }
+    let _changing = scarlett_gpu::title_memory_remapping();
+    change(&mut physical(), ops)
+}
+
 /// Maximum pages planned and applied in one remapping transaction.
 /// Independent of the number of threads that execute the host system calls.
 const DEFAULT_MAP_BATCH_PAGES: usize = 16;
@@ -1596,6 +1666,11 @@ fn title_memory_budget() -> Option<(usize, usize)> {
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
 pub extern "system" fn PcGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+    // A migrated PC title never consults a console memory profile, even
+    // when an older middleware spelling reaches this entry point.
+    if PC_ACCOUNTING.load(Ordering::Acquire) {
+        return PcMemoryStatisticsV5(_which, out);
+    }
     if out.is_null() {
         return 0;
     }

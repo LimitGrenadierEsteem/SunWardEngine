@@ -12,14 +12,21 @@ pub(super) enum DetailLevel {
 }
 
 impl DetailLevel {
-    // The existing HUD's section boundaries are layout rows 256 and 366. Each compact
-    // layout retains a 28-pixel footer; Detailed preserves the current 532.
+    // Each view contains only its own sections, plus a shared keyboard footer.
     pub(super) const fn height(self) -> i32 {
         match self {
-            Self::Basic => 284,
-            Self::Standard => 394,
-            Self::Detailed => 532,
+            Self::Basic => 226,
+            Self::Standard => 482,
+            Self::Detailed => 746,
         }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self { Self::Basic => "FPS", Self::Standard => "Overview", Self::Detailed => "Details" }
+    }
+
+    pub(super) const fn next(self) -> Self {
+        match self { Self::Basic => Self::Standard, Self::Standard => Self::Detailed, Self::Detailed => Self::Basic }
     }
 
     pub(super) const fn footer_y(self) -> i32 {
@@ -278,13 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn view_cycle_retains_three_compatible_modes() {
+        assert_eq!(DetailLevel::Basic.next(), DetailLevel::Standard);
+        assert_eq!(DetailLevel::Standard.next(), DetailLevel::Detailed);
+        assert_eq!(DetailLevel::Detailed.next(), DetailLevel::Basic);
+        assert_eq!(DetailLevel::Standard.name(), "Overview");
+    }
+
+    #[test]
     fn detail_heights_preserve_sections_and_footer() {
-        assert_eq!(DetailLevel::Basic.height(), 284);
-        assert_eq!(DetailLevel::Standard.height(), 394);
-        assert_eq!(DetailLevel::Detailed.height(), 532);
-        assert_eq!(DetailLevel::Basic.footer_y(), 260);
-        assert_eq!(DetailLevel::Standard.footer_y(), 370);
-        assert_eq!(DetailLevel::Detailed.footer_y(), 508);
+        assert_eq!(DetailLevel::Basic.height(), 226);
+        assert_eq!(DetailLevel::Standard.height(), 482);
+        assert_eq!(DetailLevel::Detailed.height(), 746);
+        assert_eq!(DetailLevel::Basic.footer_y(), 202);
+        assert_eq!(DetailLevel::Standard.footer_y(), 458);
+        assert_eq!(DetailLevel::Detailed.footer_y(), 722);
     }
 
     #[test]

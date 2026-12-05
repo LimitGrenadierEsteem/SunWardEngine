@@ -379,7 +379,7 @@ impl Host {
         let buffer = loop {
             let mut buffer: Option<ID3D12Resource> = None;
             // SAFETY: plain creation of a device-local buffer.
-            let made = unsafe {
+            let made = local_preflight(self,&desc).and_then(|()| unsafe {
                 self.device.CreateCommittedResource(
                     &heap,
                     not_resident(),
@@ -388,7 +388,7 @@ impl Host {
                     None,
                     &mut buffer,
                 )
-            };
+            });
             #[cfg(feature = "diagnostics")]
             if let Some(b) = &buffer {
                 crate::book::made(b, || "an unordered access buffer".into());
@@ -416,7 +416,12 @@ impl Host {
                         }
                     }
                     crate::residency::allocation_error(&e);
-                    tracing::error!(error = %e, size, "DEFAULT buffer allocation or residency failed");
+                    static FAILURES: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                    let failed=FAILURES.fetch_add(1,Ordering::Relaxed)+1;
+                    if failed<=16 || failed.is_power_of_two() || e.code()!=windows::Win32::Foundation::E_OUTOFMEMORY {
+                        tracing::error!(error = %e,size,failed,caller_file=caller.file(),caller_line=caller.line(),
+                            "DEFAULT buffer allocation or residency failed");
+                    }
                     return None;
                 }
             }

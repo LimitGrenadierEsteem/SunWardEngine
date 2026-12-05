@@ -95,7 +95,7 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 crate::descriptor::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && empty_placed_view(&view).is_none() && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -140,7 +140,7 @@ impl HostHeap {
                     let kept = if later {
                         None
                     } else {
-                        make_twinned_extent(&view, self.at(physical)?, self.twin(physical), &mut extent)
+                        make_guest_view(&view, self.at(physical)?, self.twin(physical), &mut extent)
                     };
                     if kept.is_none() {
                         // A native buffer requested for execution is not an
@@ -148,10 +148,19 @@ impl HostHeap {
                         // pending and use the existing failed-guest retry.
                         let real_texture = matches!(&view,
                             View::Shader(resource, _) | View::Unordered(resource, _, _) if *resource != 0);
-                        if !later && (view.is_buffer() || (self.is_virtualized() && real_texture))
+                        if !later && (view.is_buffer() || empty_placed_view(&view).is_some() || explicit_null_buffer(&view) || explicit_null_texture(&view)
+                            || (self.is_virtualized() && real_texture))
                             && crate::resource::pc_native_profile::enabled()
                         {
-                            tracing::debug!(guest = index, "native resource descriptor publication pending");
+                            // Report newly failed records, not every retry.
+                            if !self.guest_failed(index) {
+                                static FAILED: AtomicU64 = AtomicU64::new(0);
+                                let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                                if failed <= 8 || failed.is_power_of_two() {
+                                    tracing::warn!(guest = index, ?view, failed,
+                                        "native resource descriptor publication pending");
+                                }
+                            }
                             return None;
                         }
                         if self.sampler {
@@ -191,9 +200,7 @@ impl HostHeap {
         guest: &crate::descriptor::Heap,
         list: &crate::host::HostList,
     ) {
-        if !self.guest_retry_ready() {
-            return;
-        }
+        let Some(_round) = self.begin_guest_retry() else { return; };
         // Completed deferred uploads keep their existing publication path.
         // In-flight uploads must never become visible through this retry.
         self.texture_slots_flip();

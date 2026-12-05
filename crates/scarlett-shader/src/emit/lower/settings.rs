@@ -184,7 +184,9 @@ pub fn host_settings() -> [u32; 7] {
         super::super::shader::raw_views(),
         host_rdna(),
         u32::from(raw_size_own_handle()),
-        u32::from(super::super::host_barycentrics()),
+        // Compatibility signature ABI 2 (scalar per-vertex transport).
+        // Native hardware barycentrics keep their existing fingerprint.
+        if super::super::host_barycentrics(){1}else{2},
         if wave64_pair_sync() {
             WAVE64_PAIR_SYNC_ABI
         } else {

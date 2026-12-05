@@ -605,14 +605,33 @@ fn make(
 }
 
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
-            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-            .ok()
-    })
-    .as_ref()
+    use std::time::{Duration, Instant};
+    static PASS: OnceLock<Pass> = OnceLock::new();
+    static RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Some(pass) = PASS.get() {
+        return Some(pass);
+    }
+    let host = host()?;
+    // A transient VRAM refusal at world entry must not disable lighting
+    // for the process. Do not block another recorder or compile on every draw.
+    let mut next = RETRY.try_lock().ok()?;
+    if let Some(pass) = PASS.get() {
+        return Some(pass);
+    }
+    if next.is_some_and(|at| Instant::now() < at) {
+        return None;
+    }
+    match make(&host.device, |bytes| host.uav_buffer(bytes)) {
+        Ok(pass) => {
+            let _ = PASS.set(pass);
+            PASS.get()
+        }
+        Err(error) => {
+            *next = Some(Instant::now() + Duration::from_secs(2));
+            tracing::warn!(%error, "indirect light initialization deferred; retry after memory recovery");
+            None
+        }
+    }
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {

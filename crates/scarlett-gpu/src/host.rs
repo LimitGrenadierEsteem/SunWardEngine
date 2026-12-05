@@ -285,8 +285,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    // Private geometry and indirect plans, owned by this recording. Each
-    // use restores COMMON; reset returns them only after the GPU completed.
+    // Private geometry and indirect plans. Native DIRECT lists share
+    // queue-owned generations; each use restores COMMON and every list
+    // retains its exact resources through fence completion.
     mesh_scratch: Mutex<[Option<(ID3D12Resource,u64)>;2]>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
@@ -520,6 +521,7 @@ mod list_recording;
 mod resource_retention;
 mod resource_transitions;
 mod scratch_allocator;
+pub(crate) use scratch_allocator::direct::enabled as direct_scratch_enabled;
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {

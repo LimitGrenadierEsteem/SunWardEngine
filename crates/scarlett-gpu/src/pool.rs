@@ -69,15 +69,41 @@ fn local_trim_needed(was: bool, memory: Option<[u64; 4]>, discrete: bool) -> boo
 static LOCAL_TRIM_PRESSURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// The sampled local pressure also governs native shadow cache retention.
+pub(crate) fn local_pressure() -> bool {
+    LOCAL_TRIM_PRESSURE.load(Ordering::Relaxed)
+}
+
+// Do not retain four GiB of empty texture blocks on a discrete PC just
+// because host RAM is plentiful. This only bounds empty completed blocks;
+// allocated slices and quarantine/fence ownership remain untouched.
+fn local_spare_limit(normal: usize, discrete: bool, tight: bool) -> usize {
+    if tight { 0 } else if discrete { normal.min(4) } else { normal }
+}
+
+#[test]
+fn native_empty_texture_heaps_do_not_consume_the_world_reserve() {
+    assert_eq!(local_spare_limit(64,true,false),4);
+    assert_eq!(local_spare_limit(2,true,false),2);
+    assert_eq!(local_spare_limit(64,true,true),0);
+    assert_eq!(local_spare_limit(64,false,false),64);
+}
+
 /// Sets the idle pool limits from the actual DXGI budget, once a second.
 /// This is periodic maintenance, not eviction of a live resource.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured() || crate::residency::shared_tight();
     let discrete = crate::resource::pc_native_profile::unified_memory() == Some(false);
-    let local_tight = local_trim_needed(LOCAL_TRIM_PRESSURE.load(Ordering::Relaxed), memory, discrete);
+    let projected = memory.map(|mut m| {
+        if let Some(used) = crate::resource::native_texture_pressure_usage(m[0],m[1]) {
+            m[1]=used;
+        }
+        m
+    });
+    let local_tight = local_trim_needed(LOCAL_TRIM_PRESSURE.load(Ordering::Relaxed), projected, discrete);
     LOCAL_TRIM_PRESSURE.store(local_tight, Ordering::Relaxed);
     let normal_limit = spares(memory, crate::host::keep_freed() && !pressure);
-    let limit = if local_tight { 0 } else { normal_limit };
+    let limit = local_spare_limit(normal_limit, discrete, local_tight);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // Only completed/free ranges may be returned by reclaim. The lock is
@@ -115,6 +141,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 /// Active resources and ranges waiting on fences remain with their owners.
 /// Neither pool lock is held when entering the other allocator.
 pub(crate) fn trim_local_for_allocation() -> u64 {
+    // When every request hits the same exhausted budget, an empty trim
+    // cannot create capacity. Coalesce only no-progress attempts. Successful
+    // trims remain immediately useful; no active allocation or fence is cut.
+    static GATE: Mutex<()> = Mutex::new(());
+    static EMPTY_AT: AtomicU64 = AtomicU64::new(0);
+    let Ok(_gate) = GATE.try_lock() else { return 0; };
+    let stamp = crate::host::coarse_ms().saturating_add(1);
+    let empty = EMPTY_AT.load(Ordering::Relaxed);
+    if empty != 0 && stamp.saturating_sub(empty) < 50 {
+        return 0;
+    }
     let textures = match TEXTURES.try_lock() {
         Ok(mut pool) => {
             // The one-shot OOM trim must not permanently replace the
@@ -126,7 +163,9 @@ pub(crate) fn trim_local_for_allocation() -> u64 {
         }
         Err(_) => 0,
     };
-    textures.saturating_add(crate::tiles::trim_idle_local())
+    let released = textures.saturating_add(crate::tiles::trim_idle_local());
+    EMPTY_AT.store(if released == 0 { stamp } else { 0 }, Ordering::Relaxed);
+    released
 }
 
 #[cfg(test)]

@@ -27,16 +27,18 @@ impl HostList {
                 .saturating_mul(2)
                 .max(needed)
                 .checked_next_multiple_of(64 << 10)?;
-            let buffer = if let Some(buffer) = super::retired::take(alloc) {
+            let (buffer,alloc) = if super::direct::enabled(){
+                super::direct::take(self,super::direct::Class::Indirect,needed)?
+            } else if let Some(buffer) = super::retired::take(alloc) {
                 profile.add(PC::IndirectScratchPoolHits, 1);
-                buffer
+                (buffer,alloc)
             } else {
                 let _phase = profile.span(PS::IndirectScratchGrow);
                 let buffer = host()?.uav_buffer(alloc)?;
                 profile.add(PC::IndirectScratchGrows, 1);
                 profile.add(PC::IndirectScratchAllocatedBytes, alloc);
                 name(&buffer, || format!("indirect arguments {alloc:#x}"));
-                buffer
+                (buffer,alloc)
             };
             let old = slot.replace((buffer.clone(), alloc));
             drop(slot);
@@ -44,7 +46,7 @@ impl HostList {
                 let _phase = profile.span(PS::IndirectScratchRetire);
                 // It ends the list common, as every scratch buffer does.
                 self.indirect_common(&old_buf);
-                if batch_pool() {
+                if batch_pool() && !super::direct::enabled() {
                     self.deferred().retired_indirect.push((old_buf, old_size));
                 } else {
                     self.keep(&old_buf);

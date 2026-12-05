@@ -987,3 +987,58 @@ fn native_captured_barycentric_pso_pair() {
     unsafe{host.device.GetDeviceRemovedReason()}.unwrap();
     println!("PC_BARYCENTRIC_CAPTURE PASS count=2 native_create_or_load={}",stats.library_made+stats.library_loaded);
 }
+
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="real captured material PSOs; actual adapter with matching Agility SDK"]
+fn native_captured_material_signature_psos(){
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    let host=crate::host::host().expect("native D3D12 GPU");
+    assert_eq!(crate::resource::pc_native_profile::enable(),0);
+    assert!(!scarlett_shader::emit::host_barycentrics(),"test needs adapter without hardware barycentrics");
+    let dir=PathBuf::from(std::env::var_os("SUNWARD_TEST_MATERIAL_PSO_DIR").unwrap());
+    let keys=keys(&dir);assert_eq!(keys.len(),14);
+    let results=Mutex::new(Vec::new());
+    let ids:Vec<_>=(0..keys.len()).collect();
+    let stats=fill_native_library(&dir,&ids,2,|n,ms,result|{
+        println!("PASS50_CAPTURED_MATERIAL key={} result={result:?} ms={ms:.2}",keys[n]);
+        results.lock().unwrap().push((n,result));
+    }).unwrap();
+    let records=results.into_inner().unwrap();
+    assert_eq!(records.len(),keys.len());
+    let ready=records.iter().filter(|(_,r)|*r==FillResult::Ready).count();
+    println!("PASS50_MATERIAL_REPORT ready={ready} total={} native_created={} native_loaded={}",keys.len(),stats.library_made,stats.library_loaded);
+    unsafe{host.device.GetDeviceRemovedReason()}.unwrap();
+    assert_eq!(ready,keys.len(),"all captured material PSOs must be executable");
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="real captured material PSOs; actual adapter with matching Agility SDK"]
+fn native_captured_mesh_link_psos(){
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    let host=crate::host::host().expect("native D3D12 GPU");
+    assert_eq!(crate::resource::pc_native_profile::enable(),0);
+    assert!(!scarlett_shader::emit::host_barycentrics(),"test needs adapter without hardware barycentrics");
+    let dir=PathBuf::from(std::env::var_os("SUNWARD_TEST_MESH_LINK_DIR").unwrap());
+    let keys=keys(&dir);assert_eq!(keys.len(),3);
+    let results=Mutex::new(Vec::new());
+    let ids:Vec<_>=(0..keys.len()).collect();
+    let stats=fill_native_library(&dir,&ids,2,|n,ms,result|{
+        println!("PASS51_CAPTURED_MESH_LINK key={} result={result:?} ms={ms:.2}",keys[n]);
+        results.lock().unwrap().push((n,result));
+    }).unwrap();
+    let records=results.into_inner().unwrap();
+    assert_eq!(records.len(),keys.len());
+    let ready=records.iter().filter(|(_,r)|*r==FillResult::Ready).count();
+    println!("PASS51_MESH_LINK_REPORT ready={ready} total={} native_created={} native_loaded={}",keys.len(),stats.library_made,stats.library_loaded);
+    unsafe{host.device.GetDeviceRemovedReason()}.unwrap();
+    assert_eq!(ready,keys.len(),"all captured mesh link PSOs must be executable");
+}

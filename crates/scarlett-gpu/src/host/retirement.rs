@@ -19,13 +19,13 @@ static RETIRED_ORDERED: Mutex<RetirementBuckets<Retired>> = Mutex::new(Retiremen
 
 pub(super) fn ordered_retirement() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SCARLETT_ORDERED_RETIREMENT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("SCARLETT_ORDERED_RETIREMENT").is_none_or(|v| v != "0"))
 }
 pub(super) fn retirement_dedup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ordered_retirement()
         && *ON
-            .get_or_init(|| std::env::var_os("SCARLETT_RETIREMENT_DEDUP").is_some_and(|v| v == "1"))
+            .get_or_init(|| std::env::var_os("SCARLETT_RETIREMENT_DEDUP").is_none_or(|v| v != "0"))
 }
 pub(super) static LIST_KEEP_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];

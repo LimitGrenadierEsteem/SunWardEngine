@@ -4,6 +4,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 struct Gate {
     limit: usize,
+    adaptive: bool,
     active: Mutex<usize>,
     ready: Condvar,
     peak: AtomicU64,
@@ -14,6 +15,7 @@ impl Gate {
     const fn new(limit: usize) -> Self {
         Self {
             limit,
+            adaptive: false,
             active: Mutex::new(0),
             ready: Condvar::new(),
             peak: AtomicU64::new(0),
@@ -21,9 +23,15 @@ impl Gate {
             wait_us: AtomicU64::new(0),
         }
     }
+    fn adaptive() -> Self {
+        Self { adaptive: true, ..Self::new(4) }
+    }
+    fn effective_limit(&self) -> usize {
+        if self.adaptive { memory_limit().min(self.limit) } else { self.limit }
+    }
     fn enter(&self) -> Permit<'_> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active >= self.limit {
+        if *active >= self.effective_limit() {
             let began = std::time::Instant::now();
             let _span = crate::slow_profile::scope(
                 "pipeline_library",
@@ -34,7 +42,7 @@ impl Gate {
             self.waits.fetch_add(1, Relaxed);
             active = self
                 .ready
-                .wait_while(active, |n| *n >= self.limit)
+                .wait_while(active, |n| *n >= self.effective_limit())
                 .unwrap_or_else(|e| e.into_inner());
             self.wait_us
                 .fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -97,13 +105,38 @@ fn policy() -> &'static Policy {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
         };
-        Policy::new(
-            read("SCARLETT_PSO_CREATE_LIMIT").unwrap_or(0),
-            read("SCARLETT_GRAPHICS_PSO_CREATE_LIMIT"),
-            read("SCARLETT_COMPUTE_PSO_CREATE_LIMIT"),
-        )
+        let shared = read("SCARLETT_PSO_CREATE_LIMIT");
+        let graphics = read("SCARLETT_GRAPHICS_PSO_CREATE_LIMIT");
+        let compute = read("SCARLETT_COMPUTE_PSO_CREATE_LIMIT");
+        if shared.is_none() && graphics.is_none() && compute.is_none()
+            && crate::resource::pc_native_profile::enabled()
+        {
+            tracing::info!("adaptive native PSO creation gate enabled");
+            Policy { shared: Some(Gate::adaptive()), graphics: None, compute: None }
+        } else {
+            Policy::new(shared.unwrap_or(0), graphics, compute)
+        }
     })
 }
+// Reserve headroom for the title and driver. Always allow one creator to
+// progress; this is admission control, not a guarantee of allocation success.
+fn slots_for_memory(total: u64, physical_free: u64, commit_free: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let headroom = physical_free.min(commit_free);
+    if total <= 16 * GIB || headroom < 4 * GIB { 1 }
+    else if total <= 32 * GIB || headroom < 8 * GIB { 2 }
+    else { 4 }
+}
+
+fn memory_limit() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: initialized structure with correct size, writable for the call.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return 1; }
+    slots_for_memory(m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile)
+}
+
 // Observe real driver concurrency even when the optional gate is disabled.
 struct Activity {
     active: AtomicU64,
@@ -170,6 +203,7 @@ pub(super) fn report() {
             tracing::debug!(
                 class,
                 limit = g.limit,
+                effective_limit = g.effective_limit(),
                 ?active,
                 peak = g.peak.load(Relaxed),
                 waits = g.waits.load(Relaxed),
@@ -182,6 +216,16 @@ pub(super) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_pressure_bounds_native_creators() {
+        let g = 1024 * 1024 * 1024;
+        assert_eq!(slots_for_memory(16*g, 12*g, 20*g), 1);
+        assert_eq!(slots_for_memory(64*g, 3*g, 20*g), 1);
+        assert_eq!(slots_for_memory(64*g, 20*g, 2*g), 1);
+        assert_eq!(slots_for_memory(32*g, 12*g, 20*g), 2);
+        assert_eq!(slots_for_memory(64*g, 12*g, 20*g), 4);
+    }
+
     #[test]
     fn ungated_activity_tracks_overlap_and_unwind() {
         let activity = Activity::new();

@@ -84,7 +84,7 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if self.s.inputs.iter().any(|e|super::super::barycentric_compat::private(&e.name))
-            && self.s.inputs.iter().any(|e|e.row.is_some_and(|r|r>=32)) {
+            && !super::super::barycentric_compat::compact_pixel_inputs(&mut self.s.inputs) {
             return Err(unsupported(0,"software barycentrics exceed the 32-register signature budget"));
         }
         Ok(Lowered {

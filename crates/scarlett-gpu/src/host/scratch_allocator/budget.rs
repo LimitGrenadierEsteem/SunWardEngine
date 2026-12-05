@@ -62,7 +62,11 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = take_card_budget(host()?)?;
+        let buffer = if super::direct::enabled(){
+            super::direct::take(self,super::direct::Class::Budget,256)?.0
+        }else{
+            take_card_budget(host()?)?
+        };
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }

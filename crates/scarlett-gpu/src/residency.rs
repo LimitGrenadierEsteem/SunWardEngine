@@ -384,14 +384,32 @@ pub(crate) fn texture_ram_guard_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("SCARLETT_TEXTURE_RAM_GUARD").is_none_or(|v| v != "0"))
 }
 
-fn texture_ram_ceiling(base: u64, physical: u64, commit: u64) -> u64 {
-    // A speculative upload can touch previously nonresident pages, even if
-    // its staging buffer already exists. Leave memory for required work.
+fn texture_ram_ceiling_for(base: u64, physical: u64, commit: u64, discrete: bool) -> u64 {
+    // Speculative uploads can fault previously nonresident guest pages even
+    // when staging already exists. A discrete PC also needs CPU transfer,
+    // command recording and world-entry memory outside the LOCAL heaps.
     if physical == u64::MAX || commit == u64::MAX {
         return 0;
     }
-    base.min(physical.saturating_sub(GIB) / 8)
-        .min(commit.saturating_sub(GIB) / 8)
+    let reserve = if discrete { 2 * GIB } else { GIB };
+    base.min(physical.saturating_sub(reserve) / 8)
+        .min(commit.saturating_sub(reserve) / 8)
+}
+
+#[cfg(test)]
+fn texture_ram_ceiling(base: u64, physical: u64, commit: u64) -> u64 {
+    texture_ram_ceiling_for(base,physical,commit,false)
+}
+
+#[test]
+fn native_prefetch_stops_before_physical_or_commit_exhaustion() {
+    let base = 768 * MIB;
+    assert_eq!(texture_ram_ceiling_for(base,396*MIB,8*GIB,true),0);
+    assert_eq!(texture_ram_ceiling_for(base,2*GIB,8*GIB,true),0);
+    assert_eq!(texture_ram_ceiling_for(base,8*GIB,2*GIB,true),0);
+    assert_eq!(texture_ram_ceiling_for(base,3*GIB,8*GIB,true),128*MIB);
+    assert_eq!(texture_ram_ceiling_for(base,16*GIB,16*GIB,true),base);
+    assert_eq!(texture_ram_ceiling_for(base,2*GIB,16*GIB,false),128*MIB);
 }
 
 pub(crate) fn texture_ram_guard_ceiling(base: u64) -> u64 {
@@ -399,7 +417,8 @@ pub(crate) fn texture_ram_guard_ceiling(base: u64) -> u64 {
         return base;
     }
     let commit = sample_commit(crate::host::coarse_ms());
-    texture_ram_ceiling(base, AVAILABLE_PHYSICAL.load(Ordering::Relaxed), commit)
+    texture_ram_ceiling_for(base, AVAILABLE_PHYSICAL.load(Ordering::Relaxed), commit,
+        crate::resource::pc_native_profile::unified_memory() == Some(false))
 }
 
 #[test]

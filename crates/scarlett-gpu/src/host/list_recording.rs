@@ -201,6 +201,18 @@ impl HostList {
         ));
     }
 
+    /// Discard fills belonging to a fresh table that failed preparation.
+    /// The caller still exclusively owns its slots; no root table or draw
+    /// was recorded for them. Other resource work is deliberately retained.
+    pub(crate) fn cancel_unbound_table_fills(&self, heap: usize, first: u32, n: u32) -> usize {
+        let mut deferred = self.deferred();
+        let before = deferred.copies.len();
+        deferred.copies.retain(|step| !matches!(step,
+            Step::Fill(_, _, _, Some(card_steps::FillTo::Slot(h, index)))
+                if *h == heap && index.checked_sub(first).is_some_and(|offset| offset < n)));
+        before - deferred.copies.len()
+    }
+
     /// Reuse is allowed only at the exact same deferred fill frontier.
     pub(crate) fn last_constant_fill(&self, src: u64, len: u32, slot: (usize, u32)) -> bool {
         matches!(self.deferred().copies.last(),Some(Step::Fill(_,address,bytes,Some(card_steps::FillTo::Slot(heap,index))))
@@ -278,13 +290,37 @@ impl HostList {
             .push((buffer, dst as usize, [row, rows, pitch]));
     }
 
+    /// Observe resource preparation across two tiles of one mesh call.
+    pub(crate) fn mesh_preparation_stamp(&self) -> [u64;12] {
+        let d=self.deferred();
+        [self.epoch(),d.copies.len() as u64,d.shader_marks,
+            d.writes.len() as u64,d.uploads.len() as u64,
+            d.guest_mappings.len() as u64,d.kept.len() as u64,
+            d.texture_copies.len() as u64,d.native_buffer_owners.len() as u64,
+            d.backs.len() as u64,d.back_wanted.len() as u64,d.texture_backs.len() as u64]
+    }
+
     /// Explicit signals, not timestamp queries, are submission boundaries.
     pub(crate) fn has_deferred_value_write(&self) -> bool {
         self.deferred().writes.iter().any(|(_,w,_)| matches!(w,crate::queue::Written::Value(_)))
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn trace_value_writes(&self,stage:&'static str,queue:usize){
+        if !crate::list::value_trace::enabled(){return;}
+        for &(at,w,n) in &self.deferred().writes{
+            if let crate::queue::Written::Value(v)=w{
+                crate::list::value_trace::record(stage,at,v,n,self.recording_id() as usize,queue);
+            }
+        }
+    }
+
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+        #[cfg(feature = "diagnostics")]
+        if let crate::queue::Written::Value(v)=what{
+            crate::list::value_trace::record("record",dst as usize,v,bytes,self.recording_id() as usize,0);
+        }
     }
 }

@@ -73,6 +73,28 @@ pub(super) fn wait(p: &Pending, frame: u64) {
     if p.made.get().is_some() {
         return;
     }
+    // One-shot scene producers share a wall-clock deadline, not exclusive
+    // reservations: concurrent recording threads must all be able to wait.
+    if p.scene_input && screens_first() {
+        static SCENE_DEADLINE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+        let budget = screen_budget().min(Duration::from_secs(10));
+        let deadline = {
+            let mut slot = SCENE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|(f, _)| *f < frame) {
+                *slot = Some((frame, Instant::now() + budget));
+            }
+            slot.as_ref().filter(|(f, _)| *f == frame).map(|(_, d)| *d)
+        };
+        if let Some(deadline) = deadline {
+            let (lock, done) = done_for(p);
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _result = done.wait_timeout_while(
+                held, deadline.saturating_duration_since(Instant::now()),
+                |_| p.made.get().is_none(),
+            ).unwrap_or_else(|e| e.into_inner());
+        }
+        return;
+    }
     let screen = p.screen && screens_first();
     let budget = if screen {
         screen_budget()

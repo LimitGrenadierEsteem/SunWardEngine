@@ -107,11 +107,13 @@ impl State {
         }
         // A missing root is an intentional null; a supplied address whose
         // backing could not be made resident is not. Do not cache or bind
-        // the failed slot in the native profile. The recording owns its
-        // dynamic slot until reset/fence retirement.
+        // the failed slot in the native profile. Nothing bound the
+        // new slot, so the reservation can be returned immediately.
         if crate::resource::pc_native_profile::enabled()
             && address.is_some() && slot.shadow.is_none()
         {
+            self.dynamic.pop();
+            host.release(host.id(), index, 1);
             return None;
         }
         let extent = slot.extent;
@@ -175,6 +177,8 @@ impl State {
         if crate::resource::pc_native_profile::enabled()
             && address.is_some() && slot.shadow.is_none()
         {
+            self.dynamic.pop();
+            host.release(host.id(), index, 1);
             return None;
         }
         let extent = slot.extent;

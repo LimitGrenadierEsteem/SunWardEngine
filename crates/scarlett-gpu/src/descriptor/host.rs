@@ -463,8 +463,8 @@ pub(crate) use texture_queue::*;
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
-        View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Placed(false, resource, desc) => resource[0] != 1 && (desc[10] != 0 || desc[11] != 0),
+        View::Shader(r, _) => *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
         _ => false,
     }
 }
@@ -872,6 +872,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if address == 0 { return None; }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))

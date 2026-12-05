@@ -245,7 +245,7 @@ pub(crate) fn resident(
 }
 
 mod local_admission;
-pub(crate) use local_admission::local_admission_stats;
+pub(crate) use local_admission::{local_admission_stats,preflight as local_preflight};
 
 /// Native DEFAULT memory must satisfy the current local DXGI budget and
 /// WDDM admission before publication. CPU-visible transfer heaps still

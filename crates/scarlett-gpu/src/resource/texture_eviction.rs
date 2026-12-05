@@ -55,9 +55,10 @@ pub(crate) fn let_go_idle() {
     });
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            let used = native_texture_pressure_usage(budget, used).unwrap_or_else(||
+                used.saturating_sub(crate::pool::texture_room())
+                    .saturating_add(crate::shadow::card_room_kept())
+                    .saturating_add(targets_room_kept()));
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),

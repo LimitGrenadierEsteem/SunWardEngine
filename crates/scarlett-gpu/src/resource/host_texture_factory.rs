@@ -119,6 +119,14 @@ pub(super) fn host_texture_as(
         let initial = D3D12_RESOURCE_STATES(crate::host::legal_for(
             d.flags, crate::host::texture_state(state),
         ) as i32);
+        // A committed texture must pass the same cheap preflight as a
+        // DEFAULT buffer, before creating an object that cannot be resident.
+        // Pooled textures above and reserved resources do not allocate a new
+        // committed heap here. resident_local still rechecks the real owner.
+        if !reserved {
+            let native_desc = unsafe { (&raw const d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+            crate::host::local_preflight(host, &native_desc)?;
+        }
         unsafe {
             if reserved {
                 host.device.CreateReservedResource((&raw const d).cast(), initial, None, &mut texture)?;
@@ -143,7 +151,12 @@ pub(super) fn host_texture_as(
         crate::pool::trim_local_for_allocation,
     ).inspect_err(|e| {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "native texture allocation or residency refused");
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static FAILURES:AtomicU64=AtomicU64::new(0);
+        let failed=FAILURES.fetch_add(1,Ordering::Relaxed)+1;
+        if failed<=16 || failed.is_power_of_two() || e.code()!=E_OUTOFMEMORY{
+            tracing::warn!(error = %e, desc = ?d, reserved, failed, "native texture allocation or residency refused");
+        }
     })?;
     if !reserved {
         crate::host::mapped(&host.device)?;

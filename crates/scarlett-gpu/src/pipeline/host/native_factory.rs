@@ -331,7 +331,17 @@ impl HostPipeline {
                         0,
                         "none",
                     );
-                    unsafe { host.device.CreateComputePipelineState(&desc) }
+                    unsafe { host.device.CreateComputePipelineState(&desc) }.inspect_err(|e| {
+                        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+                        let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                        memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                        let valid = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+                        tracing::warn!(hresult = e.code().0 as u32, dxil_bytes = shader_bytes(0).len(),
+                            root_bytes = root_blob.len(), memory_valid = valid,
+                            physical_free_mib = memory.ullAvailPhys >> 20,
+                            commit_free_mib = memory.ullAvailPageFile >> 20,
+                            ?shaders, "direct compute PSO creation failed");
+                    })
                 },
             );
             let pso = match made {

@@ -296,3 +296,45 @@ pub fn guest_view_buffer_probe(
 
 #[cfg(test)]
 mod tests;
+
+/// A real translated scalar heap read fixture, not a second hand-written
+/// implementation of the shader lowering. User constants select source
+/// guest slot and output guest slot. Read the first, last and out-of-range
+/// dwords of a sixteen-byte constant and store them through a RAW UAV.
+#[cfg(feature="diagnostics")]
+pub fn native_constant_heap_probe() -> super::HostShader {
+    use crate::{io,ir,resource,structure};
+    use crate::native::{NativeProgram,HwStage,RootParam,RootType,StageIo,ComputeIo};
+    use super::{HostShader,lower};
+    let mut words=vec![
+        0xbe850380u32, // s5=0
+        0x8f068500, // s6=s0<<5
+        0x8f078501, // s7=s1<<5
+        0xf4080202, 6<<25, // s_load_dwordx4 s[8:11], s[4:5], s6
+        0xf4080302, 7<<25, // s_load_dwordx4 s[12:15], s[4:5], s7
+    ];
+    for (i,off) in [0u32,12,16].into_iter().enumerate(){
+        let reg=16+i as u32;
+        words.extend([0xf4200004|(reg<<6),0xfa000000|off,
+            0x7e000200|reg,0xe0700000|(i as u32*4),0x80030000]);
+    }
+    words.push(0xbf810000);
+    let native=NativeProgram{
+        stage:HwStage::Cs,wave64:false,vgprs:8,
+        layout:vec![
+            RootParam{root:RootType::Constants,table_offset_dwords:0,sgprs:4,base_register:0,user_data:0,slot:0},
+            RootParam{root:RootType::ResourceHeap,table_offset_dwords:0,sgprs:1,base_register:0,user_data:4,slot:1},
+        ],
+        used:Vec::new(),io:StageIo::Cs(ComputeIo{rsrc2:5<<1,threads:[1,1,1]}),
+        code:words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let p=ir::build(&native.code,native.wave64,native.vgprs).unwrap();
+    let st=structure::structure(&p).unwrap();
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+    let io=io::raise(&p,&native).unwrap();
+    let l=lower::lower(&lower::Parts{native:&native,p:&p,st:&st,io:&io,res:&res,
+        inputs:Vec::new(),outputs:Vec::new(),prims:Vec::new(),mesh_stride:0}).unwrap();
+    HostShader{stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+        static_samplers:Vec::new(),root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+        root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views}
+}

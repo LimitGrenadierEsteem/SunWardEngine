@@ -1,5 +1,22 @@
 //! Ambient fallback after a compute dispatch.
 use super::*;
+use windows::core::Interface;
+
+// Validate the guest view's class, but obtain the actual resource from the
+// physical descriptor snapshot. Placed views have no resource-object handle;
+// resolving them again here could create a second backing or use stale state.
+fn ambient_texture_view(kind: ResourceType, view: &View) -> bool {
+    match (kind, view) {
+        (ResourceType::Srv, View::Shader(r, _))
+        | (ResourceType::Uav, View::Unordered(r, _, _)) => *r != 0,
+        (ResourceType::Srv | ResourceType::Uav, View::Placed(unordered, resource, desc)) =>
+            *unordered == (kind == ResourceType::Uav)
+                && matches!(resource[0], 2..=4)
+                && (desc[10] != 0 || desc[11] != 0),
+        _ => false,
+    }
+}
+
 impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
@@ -30,12 +47,17 @@ impl State {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
+            // The post-pass must use the very same CBV/SRV/UAV heap and
+            // relocated table as the dispatch it follows.
+            if !std::ptr::eq(self.heap_of(*table)?, title_heap) {
+                return None;
+            }
             let handle = table.checked_add(u64::from(offset).checked_mul(4)?)?;
             table_plan::checked_table_span(handle, title_heap.start, heap.count(), 1, 32)?;
-            let resource = match crate::descriptor::view(handle)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
-                _ => return None,
-            };
+            let view = crate::descriptor::view(handle)?;
+            if !ambient_texture_view(kind, &view) {
+                return None;
+            }
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
                 Some(m) => m.1,
                 // In a virtual heap only an explicitly relocated table
@@ -43,11 +65,17 @@ impl State {
                 None if heap.is_virtualized() => return None,
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
-            let host = crate::resource::host_resource(resource as This)?;
-            // SAFETY: a live resource.
-            let desc = unsafe { host.texture.GetDesc() };
             let index = table_plan::physical_table_index(start, offset)?;
-            Some((desc, heap.gpu_handle(index)?, resource))
+            let gpu = heap.gpu_handle(index)?;
+            let backing = heap.kept_in(index)?;
+            // SAFETY: a live resource retained by the published slot.
+            let desc = unsafe { backing.GetDesc() };
+            if !matches!(desc.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                return None;
+            }
+            let identity = backing.as_raw() as usize;
+            list.keep(&backing);
+            Some((desc, gpu, identity))
         };
         if role == Role::Gather {
             // Each place the light from behind may be written to, once an
@@ -116,6 +144,7 @@ impl State {
         if of.Format.0 != format
             || (seen.Width, seen.Height) != (of.Width, of.Height)
             || volume != (role == Role::Air)
+            || (role == Role::Resolve && seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
         {
             once!(
                 ?role,
@@ -134,5 +163,28 @@ impl State {
                 slices: u32::from(of.DepthOrArraySize),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ambient_accepts_only_backed_texture_views_of_the_bound_kind() {
+        let mut shape = [0u32; 14];
+        let mut view = [0u32; 16];
+        shape[0] = 3;
+        view[10] = 0x10000;
+        assert!(ambient_texture_view(ResourceType::Srv, &View::Placed(false, shape, view)));
+        assert!(ambient_texture_view(ResourceType::Uav, &View::Placed(true, shape, view)));
+        assert!(!ambient_texture_view(ResourceType::Uav, &View::Placed(false, shape, view)));
+        assert!(!ambient_texture_view(ResourceType::Srv, &View::Placed(true, shape, view)));
+        shape[0] = 1;
+        assert!(!ambient_texture_view(ResourceType::Srv, &View::Placed(false, shape, view)));
+        shape[0] = 3;
+        view[10] = 0;
+        assert!(!ambient_texture_view(ResourceType::Srv, &View::Placed(false, shape, view)));
+        assert!(!ambient_texture_view(ResourceType::Srv, &View::Shader(0, None)));
+        assert!(!ambient_texture_view(ResourceType::Uav, &View::Unordered(0, 0, None)));
     }
 }

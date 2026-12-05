@@ -1,6 +1,179 @@
 //! null views.
 use super::*;
 
+/// A real null buffer descriptor has a class and numeric type even
+/// when the title supplies no resource and NumElements is zero. Match the
+/// representation used for real native buffers, not a generic null texture.
+pub(super) fn explicit_null_buffer(view: &View) -> bool {
+    matches!(view, View::Shader(0, Some(d)) | View::Unordered(0, 0, Some(d)) if d[1] == 1)
+}
+
+/// The title creates resource descriptions before allocating their memory.
+/// A zero-length buffer or an address-zero texture has no backing range
+/// by definition. Preserve its descriptor kind, but never allocate at a
+/// sentinel address or add it to the streaming/alias invalidation queues.
+pub(crate) fn empty_placed_view(view: &View) -> Option<View> {
+    let View::Placed(unordered, resource, desc) = view else { return None; };
+    let words: [u32;10] = desc[..10].try_into().ok()?;
+    let empty = match resource[0] {
+        // Address zero is an unbacked placed resource, even when its
+        // description already declares a nonzero future buffer size.
+        // Do not classify nonzero, misaligned addresses as null.
+        1 => words[1] == 1 && ((resource[4] == 0 && resource[5] == 0)
+            || (desc[10] == 0 && desc[11] == 0)),
+        2..=4 => desc[10] == 0 && desc[11] == 0
+            && if *unordered { matches!(words[1],2|3|4|5|8) }
+               else { (2..=10).contains(&words[1]) },
+        _ => false,
+    };
+    if !empty { return None; }
+    Some(if *unordered { View::Unordered(0,0,Some(words)) } else { View::Shader(0,Some(words)) })
+}
+
+pub(super) fn explicit_null_texture(view: &View) -> bool {
+    matches!(view, View::Shader(0, Some(d)) if (2..=10).contains(&d[1]))
+        || matches!(view, View::Unordered(0, 0, Some(d)) if matches!(d[1], 2|3|4|5|8))
+}
+
+/// Preserve the numeric format and dimensionality of a real explicit
+/// null texture. Zero-filled title union fields are not legal mip/array
+/// counts on D3D12; use a legal single subresource.
+pub(super) fn make_explicit_null_texture(
+    view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let device = &host()?.device;
+    let (words, srv) = match view {
+        View::Shader(0, Some(d)) if (2..=10).contains(&d[1]) => (d,true),
+        View::Unordered(0, 0, Some(d)) if matches!(d[1],2|3|4|5|8) => (d,false),
+        _ => return None,
+    };
+    let format = DXGI_FORMAT(crate::resource::pc_format(words[0]) as i32);
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    let dimension = match (srv,words[1]) {
+        (_,2|3) => D3D12_FORMAT_SUPPORT1_TEXTURE1D,
+        (true,4..=7)|(false,4|5) => D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+        (true,8)|(false,8) => D3D12_FORMAT_SUPPORT1_TEXTURE3D,
+        (true,9|10) => D3D12_FORMAT_SUPPORT1_TEXTURECUBE,
+        _ => return None,
+    };
+    // Block-compressed textures can be sampled even where the adapter
+    // does not advertise an unfiltered Load operation. Their null view
+    // must keep its original supported typed format.
+    let access = if srv { D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 }
+        else { D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 };
+    if unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+        (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+        std::mem::size_of_val(&support) as u32) }.is_err()
+        || support.Support1.0 & dimension.0 != dimension.0
+        || support.Support1.0 & access == 0 { return None; }
+    if srv {
+        let mut w=[0u32;10];
+        w[0]=words[0];w[1]=words[1];w[2]=5768;
+        match words[1] {
+            6 => {},
+            7 => w[5]=1,
+            3|5|10 => {w[5]=1;w[7]=1;},
+            _ => w[5]=1,
+        }
+        let desc=srv_desc(&w);
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>,Some(&desc),at); }
+    } else {
+        let mut desc=null_uav_desc(Some(words[1]));
+        desc.Format=format;
+        if words[1]==8 {
+            desc.Anonymous.Texture3D=D3D12_TEX3D_UAV {WSize:1,..Default::default()};
+        }
+        unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>,None::<&ID3D12Resource>,Some(&desc),at); }
+    }
+    Some(None)
+}
+
+fn null_buffer_plan(view: &View) -> Option<NativePrimary> {
+    if !explicit_null_buffer(view) {
+        return None;
+    }
+    let kind = view_elements(view)?;
+    let (stride, raw, format) = kind;
+    let unit = if raw { 4 } else if stride != 0 { u64::from(stride) } else {
+        crate::resource::element(format)?.0
+    };
+    // Only the descriptor's shape matters: it has no backing allocation.
+    // Use one legal element for the D3D12 description, with a zero logical
+    // extent in the immutable shader metadata.
+    native_primary_for_access(0, unit, stride, raw, format, unit,
+        matches!(view, View::Shader(..)))
+}
+
+pub(super) fn make_explicit_null_buffer(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    extent: &mut [u32; 2],
+) -> Option<Kept> {
+    let plan = null_buffer_plan(view)?;
+    let device = &host()?.device;
+    let srv = matches!(view, View::Shader(..));
+    if !plan.raw && plan.stride == 0
+        && !matches!(plan.format.0, 41..=43) {
+        // The three R32 scalar formats are mandatory. Other typed formats
+        // must be supported for the relevant buffer view on this adapter.
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: plan.format, ..Default::default()
+        };
+        let needed = D3D12_FORMAT_SUPPORT1_BUFFER.0 | if srv {
+            D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0
+        } else {
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+        };
+        if unsafe { device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+            std::mem::size_of_val(&support) as u32,
+        ) }.is_err() || support.Support1.0 & needed != needed {
+            return None;
+        }
+    }
+    let write = |at, p: NativePrimary| {
+        // SAFETY: the caller owns this CPU descriptor slot. A null resource
+        // with a valid description is an explicit D3D12 null descriptor.
+        unsafe {
+            if srv {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: p.format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: p.first, NumElements: p.count,
+                            StructureByteStride: p.stride,
+                            Flags: if p.raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                        }
+                    },
+                };
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+            } else {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: p.format, ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: p.first, NumElements: p.count,
+                            StructureByteStride: p.stride, CounterOffsetInBytes: 0,
+                            Flags: if p.raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+                        }
+                    },
+                };
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+            }
+        }
+    };
+    write(at, plan);
+    if let Some(twin) = twin {
+        write(twin, NativePrimary { format: DXGI_FORMAT_R32_TYPELESS,
+            first: 0, count: 1, stride: 0, raw: true });
+    }
+    *extent = [native_srv_extent_flags(plan, view_elements(view)?), 0];
+    Some(None)
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.

@@ -234,12 +234,13 @@ impl State {
                 profile,
             ) {
                 once!(slot, compute, n, "descriptor table binding rejected: materialization failed");
-                // A failed materialization may already have queued earlier
-                // CBV fills or resource refreshes on this recording. Keep
-                // its slots under the same list lifetime as successful
-                // tables rather than recycling them before reset/fences.
-                self.dynamic
-                    .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+                // No root table has been bound to this unpublished range.
+                // Remove its only deferred slot users before returning the
+                // reservation. Keep resource refreshes and scratch storage
+                // alive; their lifetime is independent of these slots.
+                self.last_cbv_alias = None;
+                list.cancel_unbound_table_fills(std::ptr::from_ref(heap) as usize, first, n);
+                host.release(host.id(), first, n);
                 made.push((slot, u32::MAX));
                 continue;
             }
@@ -345,6 +346,125 @@ mod tests {
         assert_eq!(native.dynamic_free_for_test(), capacity);
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
         println!("PASS44_DESCRIPTOR_FENCE capacity={capacity} first={first} waiting={} signal={signal} reclaimed_all=true", b/32);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "physical GTX/D3D12 null descriptor and failed-table lifetime acceptance"]
+    fn native_explicit_null_buffers_and_failed_table_rollback() {
+        let version = std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+        let path = std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+        crate::agility::configure(version, &path).expect("selected Agility SDK");
+        scarlett_core::logging::init("info");
+        let h = crate::host::host().expect("physical D3D12 adapter");
+        assert_eq!(crate::resource::pc_native_profile::enable(), 0);
+        assert_eq!(crate::resource::pc_native_profile::unified_memory(), Some(false));
+        #[repr(C)]
+        struct HeapInput { desc: [u32; 4], placement: [u64; 2] }
+        let input = HeapInput { desc: [0, 1_245_184, 1, 0], placement: [0, 0] };
+        let iid = crate::object::guid(0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
+        let mut title = std::ptr::null();
+        assert_eq!(crate::descriptor::create_heap(std::ptr::null(), (&raw const input.desc).cast(), &iid, &mut title), crate::object::S_OK);
+        let guest = crate::descriptor::heap(title);
+        let native = guest.host().expect("virtual guest heap");
+        assert!(native.is_virtualized());
+        let capacity = native.dynamic_capacity();
+        let fixture = crate::upload::PendingReserve::new(65536).expect("committed CBV source");
+        let address = fixture.address() as u64;
+        let constant = [address as u32, (address >> 32) as u32, 256, 0];
+        let srv = [42, 1, 5768, 0, 0, 0, 0, 0, 0, 0];
+        let uav = [42, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let handle = |k| guest.handle(k).unwrap();
+        crate::descriptor::create_cbv(std::ptr::null(), &constant, handle(0));
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, handle(12));
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, handle(185));
+        crate::descriptor::create_uav(std::ptr::null(), std::ptr::null(), std::ptr::null(), &uav, handle(4));
+        for k in [4, 12, 185] {
+            assert!(native.mirror(k, handle(k), true).is_some(), "explicit null must publish");
+        }
+        assert!(native.failed_guest_indices().is_empty());
+        assert!(native.guest_mapping().is_some(), "explicit null records must not poison the mapping");
+        let used = |k: u32, kind| UsedResource { kind, root: RootType::Table,
+            table_offset_dwords: k * 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0 };
+        let plan = TablePlan::new(&[used(0,ResourceType::Cbv), used(4,ResourceType::Uav), used(185,ResourceType::Srv)], &[]);
+        let list = h.new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title]);
+        let bind = |state: &mut State, table| {
+            state.set_table(true, 0, table);
+            state.tables(&list,&plan,true).iter().find(|m| m.0==0).unwrap().1
+        };
+        let good = bind(&mut state,handle(0));
+        assert_ne!(good,u32::MAX);
+        let first = good/32;
+        assert_eq!(native.dynamic_free_for_test(),capacity-186);
+        // Same 186-slot table, but its final descriptor describes a
+        // nonempty view outside its real allocation. A preceding CBV
+        // queues a slot-specific fill before that rejection.
+        const BAD: u32 = 256;
+        crate::descriptor::create_cbv(std::ptr::null(), &constant, handle(BAD));
+        crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, handle(BAD+12));
+        crate::descriptor::create_uav(std::ptr::null(), std::ptr::null(), std::ptr::null(), &uav, handle(BAD+4));
+        let resource = [1,0,0,0,64,0,1,1 | 1<<16,0,1,0,1,0,0];
+        let mut outside = [0u32;16];
+        outside[..10].copy_from_slice(&[42,1,5768,0,32,0,1,0,0,0]);
+        outside[10]=address as u32;
+        outside[11]=(address>>32) as u32;
+        crate::descriptor::create_placed_srv(std::ptr::null(),&resource,&outside,handle(BAD+185));
+        let free = native.dynamic_free_for_test();
+        for _ in 0..2048 {
+            assert_eq!(bind(&mut state,handle(BAD)),u32::MAX,"real invalid resource stays rejected");
+            assert_eq!(native.dynamic_free_for_test(),free,"failed reservation leaks slots");
+        }
+        assert_eq!(state.dynamic.len(),1,"only the successful table is owned");
+        assert!(list.last_constant_fill(address,256,(std::ptr::from_ref(guest) as usize,first)),
+            "rollback must remove failed fills but preserve the earlier successful fill");
+        assert_eq!(bind(&mut state,handle(0)),good,"valid table survives retries");
+        let read = r#"
+Buffer<uint> emptyRead : register(t0);
+RWBuffer<uint> emptyWrite : register(u0);
+RWByteAddressBuffer result : register(u1);
+[RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1)")]
+[numthreads(1,1,1)]
+void main() {
+    result.Store(0, emptyRead.Load(0));
+    emptyWrite[0] = 0x12345678;
+    DeviceMemoryBarrier();
+    result.Store(4, emptyWrite[0]);
+    result.Store(8, 0x69405);
+}
+"#;
+        let code = crate::host::compile(read,windows::core::s!("main"),windows::core::s!("cs_5_1")).expect("typed null read/write shader");
+        let root: ID3D12RootSignature = unsafe { h.device.CreateRootSignature(0,&code) }.unwrap();
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { h.device.CreateComputePipelineState(&desc) }.unwrap();
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature); }
+        let (output, data) = h.shared_buffer(256).expect("GPU readback");
+        list.keep(&output); list.keep(&root); list.keep(&pso);
+        unsafe {
+            std::ptr::write_bytes(data,0xee,256);
+            list.list.SetDescriptorHeaps(&[Some(native.heap.clone())]);
+            list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootDescriptorTable(0,native.gpu_handle(first+12).unwrap());
+            list.list.SetComputeRootDescriptorTable(1,native.gpu_handle(first+4).unwrap());
+            list.list.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
+            list.list.Dispatch(1,1,1);
+            list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();
+        h.execute_sync_internal(&list);
+        let actual = unsafe { std::slice::from_raw_parts(data.cast::<u32>(),3) };
+        assert_eq!(actual,[0,0,0x69405],"typed null SRV/UAV GPU semantics");
+        state.retire_detached_tables();
+        assert_eq!(native.dynamic_free_for_test(),capacity);
+        assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        println!("PASS45_NULL_DESCRIPTOR_GPU capacity={capacity} rejected_tables=2048 table_slots=186 gpu_readback={actual:?} reclaimed_all=true");
     }
 
     #[test]

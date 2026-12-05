@@ -248,3 +248,113 @@ fn native_retired_indirect_scratch_reused_only_after_closed_reset() {
         "RETIRED_INDIRECT_PASS: closed_reset=true exact_size_reuse=true no_early_reuse=true high_water_retained=true"
     );
 }
+
+
+#[test]
+#[ignore="actual native DIRECT queue; recorded before submission; real GPU readback"]
+fn native_direct_scratch_shared_generations_and_ordered_readback(){
+    use super::direct;
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    assert_eq!(crate::device::enable_pc_capabilities(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_queue_profile(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_native_resources(),crate::object::S_OK);
+    let host=host().unwrap();
+    assert!(direct::enabled());
+    assert_eq!(crate::resource::pc_native_profile::unified_memory(),Some(false));
+    assert_eq!(direct::stats(),(0,0));
+    const N:usize=96;
+    const STRIDE:usize=32;
+    let (src,src_data)=host.shared_buffer((N*16) as u64).unwrap();
+    let (dst,dst_data)=host.shared_buffer((N*STRIDE) as u64).unwrap();
+    let fill=crate::indirect::make_from(&host.device,r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C:register(b0){uint value;}
+RWByteAddressBuffer scratch:register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)] void main(){scratch.Store(0,value);}
+"#).unwrap();
+    unsafe{
+        std::ptr::write_bytes(dst_data,0xcd,N*STRIDE);
+        for i in 0..N{
+            let record=[3u32,1,i as u32*3,0x51000000|i as u32];
+            std::ptr::copy_nonoverlapping(record.as_ptr(),src_data.cast::<u32>().add(i*4),4);
+        }
+    }
+    let mut runs=Vec::new();
+    let mut ids=[[0usize;4];2];
+    let mut private_bytes=0u64;
+    let started=std::time::Instant::now();
+    for i in 0..N{
+        let list=host.new_list().unwrap();
+        let phase=usize::from(i>=N/2);
+        let geometry_size=if phase==0{1<<20}else{32<<20};
+        let argument_size=if phase==0{64<<10}else{128<<10};
+        let plan_size=argument_size;
+        private_bytes+=geometry_size+argument_size+plan_size+(64<<10);
+        let geometry=list.mesh_scratch_buffer(false,geometry_size).unwrap();
+        let plan=list.mesh_scratch_buffer(true,plan_size).unwrap();
+        let args=list.indirect_scratch(argument_size).unwrap();
+        let bounded=crate::indirect::bound(&list,(&src,(i*16) as u64),None,(0,16,1)).unwrap();
+        assert_eq!(bounded.as_raw(),args.as_raw());
+        let card=list.card_budget.get().unwrap().as_ref().expect("card work budget");
+        let here=[geometry.as_raw() as usize,plan.as_raw() as usize,args.as_raw() as usize,card.as_raw() as usize];
+        if i==0||i==N/2{ids[phase]=here;}
+        assert_eq!(here,ids[phase],"no per-list physical allocation");
+        assert_eq!(here.into_iter().collect::<std::collections::BTreeSet<_>>().len(),4);
+        for r in [&geometry,&plan,&args,card]{
+            assert_eq!(crate::resource::pc_native_profile::domain(r),crate::resource::pc_native_profile::Domain::Local);
+        }
+        let base=(i*STRIDE) as u64;
+        unsafe{
+            list.list.ResourceBarrier(&[transition(&bounded,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&dst,base,&bounded,0,16);
+            list.list.ResourceBarrier(&[transition(&bounded,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+            for (j,r) in [&geometry,&plan].into_iter().enumerate(){
+                list.list.ResourceBarrier(&[transition(r,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.SetComputeRootSignature(&fill.root);
+                list.list.SetPipelineState(&fill.pso);
+                list.list.SetComputeRoot32BitConstant(0,0x52000000|((j as u32)<<16)|i as u32,0);
+                list.list.SetComputeRootUnorderedAccessView(1,r.GetGPUVirtualAddress());
+                list.list.Dispatch(1,1,1);
+                list.list.ResourceBarrier(&[transition(r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&dst,base+16+(j*4) as u64,r,0,4);
+                list.list.ResourceBarrier(&[transition(r,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            // The clamp must start from a zero work budget for every list,
+            // even though all use one local UAV. Copy its actual cost out.
+            list.list.ResourceBarrier(&[transition(card,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&dst,base+24,card,0,4);
+            list.list.ResourceBarrier(&[transition(card,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        list.keep(&src);list.keep(&dst);list.keep(&fill.root);list.keep(&fill.pso);
+        list.close();
+        runs.push(list);
+    }
+    assert_eq!(ids[0][3],ids[1][3]);
+    for i in 0..3{assert_ne!(ids[0][i],ids[1][i]);}
+    let (created,live)=direct::stats();
+    assert_eq!(created,7);
+    assert_eq!(live,(32<<20)+(5<<16));
+    // Record all 96 lists before any are submitted. Submit in reverse
+    // order, so the first generation must still be valid after growth.
+    let reversed:Vec<_>=runs.iter().rev().collect();
+    host.execute(&reversed);
+    unsafe{
+        host.device.GetDeviceRemovedReason().unwrap();
+        for i in 0..N{
+            let out=std::slice::from_raw_parts(dst_data.cast::<u32>().add(i*STRIDE/4),7);
+            assert_eq!(out,[3,1,i as u32*3,0x51000000|i as u32,0x52000000|i as u32,0x52010000|i as u32,3],"GPU readback list {i}");
+        }
+    }
+    for list in &runs{list.reset();}
+    let after=host.new_list().unwrap();
+    assert_eq!(after.mesh_scratch_buffer(false,1<<20).unwrap().as_raw() as usize,ids[1][0]);
+    assert_eq!(after.indirect_scratch(64<<10).unwrap().as_raw() as usize,ids[1][2]);
+    after.close();
+    host.execute(&[&after]);
+    assert_eq!(direct::stats(),(created,live));
+    println!("PASS51_DIRECT_SCRATCH_GPU lists={N} checked_words={} generations={created} current_local_bytes={live} exclusive_payload_bytes={private_bytes} reverse_submission=true retained_growth=true budget_reset=true elapsed_ms={}",N*7,started.elapsed().as_millis());
+}

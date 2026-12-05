@@ -1046,3 +1046,328 @@ fn native_rgb32_srv_retains_original_allocation() {
     println!("PC_NATIVE_EXACT_FALLBACK_DISABLED PASS: invalid geometry and legacy allocation request rejected without a copy");
     drop(retained);
 }
+
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="native GTX bindless constant windows and null texture acceptance"]
+fn native_unaligned_constants_and_null_textures_publish_and_execute() {
+    use scarlett_shader::emit::{ROOT_CBV_SPACE,SLOT_STRIDES,SLOT_CONSTANTS,GUEST_VIEW_MAPPING_SLOT};
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    assert_eq!(crate::device::enable_pc_capabilities(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_queue_profile(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_native_resources(),crate::object::S_OK);
+    probe_view_limit();
+    assert!(scarlett_shader::emit::native_view_extents());
+    let h=host().unwrap();
+    let device=&h.device;
+    let memory=crate::upload::PendingReserve::new(65536).unwrap();
+    let address=memory.address() as u64;
+    let owner=address as usize;
+    struct Registration(usize,u64);
+    impl Drop for Registration {fn drop(&mut self){crate::shadow::unregister(self.0,self.1);}}
+    unsafe{
+        for i in 0..16384u32 { ((address as *mut u32).add(i as usize)).write(0x12340000|i); }
+    }
+    crate::shadow::register(owner,address,65536);
+    let _reg=Registration(owner,address);
+    let original=crate::shadow::find_registered(owner,address,65536).unwrap();
+    const GUEST:u32=1_245_184;
+    #[repr(C)] struct HeapInput{desc:[u32;4],placement:[u64;2]}
+    let input=HeapInput{desc:[0,GUEST,1,0],placement:[0,0]};
+    let iid=crate::object::guid(0x8efb471d,0x616c,0x4f49,[0x90,0xf7,0x12,0x7b,0xb7,0x63,0xfa,0x51]);
+    let mut title=std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(),(&raw const input.desc).cast(),&iid,&mut title),crate::object::S_OK);
+    let guest=crate::descriptor::heap(title);
+    let heap=guest.host_lease().unwrap();
+    assert!(heap.is_virtualized());
+    let before=crate::shadow::OWN_MADE.load(Ordering::Relaxed);
+    // Stress actual guest record publication, including every dword
+    // alignment and the 16/128/480-byte sizes seen in the last crash.
+    const BASE:u32=900000;
+    for i in 0..4096u32{
+        let at=address+4*u64::from(i);
+        let size=[16,128,480,3453,15,17,19][i as usize%7];
+        let handle=guest.handle(BASE+i).unwrap();
+        crate::descriptor::create_cbv(std::ptr::null(),&[at as u32,(at>>32) as u32,size,0],handle);
+        assert!(heap.mirror(BASE+i,handle,true).is_some(),"CBV {i} publication");
+        assert_eq!(heap.kept_guest(BASE+i).as_ref(),Some(&original.buffer));
+    }
+    assert!(heap.failed_guest_indices().is_empty());
+    assert_eq!(crate::shadow::OWN_MADE.load(Ordering::Relaxed),before);
+    let texture_srv=[42,4,5768,0,0,0,0,0,0,0];
+    let texture_uav=[42,8,0,0,0,0,0,0,0,0];
+    let srv=guest.handle(BASE+4096).unwrap();let uav=guest.handle(BASE+4097).unwrap();
+    crate::descriptor::create_srv(std::ptr::null(),std::ptr::null(),&texture_srv,srv);
+    crate::descriptor::create_uav(std::ptr::null(),std::ptr::null(),std::ptr::null(),&texture_uav,uav);
+    assert!(heap.mirror(BASE+4096,srv,true).is_some());
+    assert!(heap.mirror(BASE+4097,uav,true).is_some());
+    assert!(heap.failed_guest_indices().is_empty());
+    assert!(heap.guest_mapping().is_some());
+    // Actual translator's scalar instructions, including bounds checks,
+    // execute via the normal virtual mapping and physical metadata.
+    let mut shader=scarlett_shader::emit::native_constant_heap_probe();
+    assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES));
+    assert!(shader.root_srvs.contains(&GUEST_VIEW_MAPPING_SLOT));
+    let mut validator=scarlett_shader::emit::validator::Validator::load(
+        scarlett_shader::emit::validator::Validator::default_path().as_deref()).unwrap();
+    validator.validate(&mut shader.dxil).unwrap();
+    let mut params=vec![D3D12_ROOT_PARAMETER1{
+        ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+        Anonymous:D3D12_ROOT_PARAMETER1_0{Constants:D3D12_ROOT_CONSTANTS{
+            ShaderRegister:0,RegisterSpace:0,Num32BitValues:shader.user_data_dwords()}},
+    }];
+    for &slot in &shader.root_srvs{
+        params.push(D3D12_ROOT_PARAMETER1{
+            ParameterType:D3D12_ROOT_PARAMETER_TYPE_SRV,ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous:D3D12_ROOT_PARAMETER1_0{Descriptor:D3D12_ROOT_DESCRIPTOR1{
+                ShaderRegister:u32::from(slot),RegisterSpace:ROOT_CBV_SPACE,Flags:D3D12_ROOT_DESCRIPTOR_FLAG_NONE}},
+        });
+    }
+    let (root,_)=crate::pipeline::host::root_signature(device,&params,&[],true).unwrap();
+    let mut desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+        pRootSignature:std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS:D3D12_SHADER_BYTECODE{pShaderBytecode:shader.dxil.as_ptr().cast(),BytecodeLength:shader.dxil.len()},..Default::default()
+    };
+    let pso:ID3D12PipelineState=unsafe{device.CreateComputePipelineState(&desc)}.unwrap();
+    unsafe{std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);}
+    let mut tested=0;
+    for i in [0u32,3,4,5,6,9,63,66,4095]{
+        let (output,data)=h.shared_buffer(256).unwrap();
+        let out_slot=GUEST-1;
+        assert!(heap.publish_guest(out_slot,1,|slot|{
+            if !heap.raw_uav_at(slot,&output,0,256){return None;}
+            heap.write_extent(slot,[0,256]);
+            Some(Some(output.clone()))
+        }));
+        let mapping=heap.guest_mapping().unwrap();
+        let list=h.new_list().unwrap();
+        list.keep_descriptor_heap(&heap);
+        list.keep_guest_mapping(&mapping);
+        list.keep(&root);list.keep(&pso);list.keep(&output);
+        original.refresh(&list,address,65536);
+        let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+        for u in &shader.user_data{
+            ud[u.index as usize]=match (u.root,u.dword){
+                (scarlett_shader::native::RootType::Constants,0)=>BASE+i,
+                (scarlett_shader::native::RootType::Constants,1)=>out_slot,
+                _=>0,
+            };
+        }
+        unsafe{
+            std::ptr::write_bytes(data,0xee,256);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRoot32BitConstants(0,ud.len() as u32,ud.as_ptr().cast(),0);
+            for (p,&slot) in shader.root_srvs.iter().enumerate(){
+                let gpu=match slot{
+                    SLOT_STRIDES=>heap.strides_buffer().unwrap().GetGPUVirtualAddress(),
+                    GUEST_VIEW_MAPPING_SLOT=>mapping.gpu,
+                    _=>panic!("unexpected root {slot}"),
+                };
+                list.list.SetComputeRootShaderResourceView(p as u32+1,gpu);
+            }
+            list.list.Dispatch(1,1,1);
+            list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();h.execute_sync_internal(&list);
+        let got=unsafe{std::slice::from_raw_parts(data.cast::<u32>(),3)};
+        let size=[16u32,128,480,3453,15,17,19][i as usize%7];
+        let expected=[0u32,12,16].map(|off|if off+4<=size{0x12340000|(i+off/4)}else{0});
+        assert_eq!(got,expected,"real lowered scalar reads, slot {i} size {size}");
+        tested+=3;
+    }
+    assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+    // In addition to successful bindless publication, exercise the two
+    // exact null texture dimensions from the crash in a real dispatch.
+    let first=heap.dynamic(2).unwrap();
+    assert!(heap.make_at(first,&View::Shader(0,Some(texture_srv))));
+    assert!(heap.make_at(first+1,&View::Unordered(0,0,Some(texture_uav))));
+    let code=crate::host::compile(r#"
+Texture2D<uint> src : register(t0);
+RWTexture3D<uint> dst : register(u0);
+RWByteAddressBuffer result : register(u1);
+[RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1)")]
+[numthreads(1,1,1)] void main(){
+    result.Store(0,src.Load(int3(0,0,0)));
+    dst[uint3(0,0,0)]=0x12345678;
+    DeviceMemoryBarrier();
+    result.Store(4,dst[uint3(0,0,0)]);
+    result.Store(8,0x46000001);
+}
+"#,windows::core::s!("main"),windows::core::s!("cs_5_1")).unwrap();
+    let null_root:ID3D12RootSignature=unsafe{device.CreateRootSignature(0,&code)}.unwrap();
+    let mut desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+        pRootSignature:std::mem::ManuallyDrop::new(Some(null_root.clone())),
+        CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.as_ptr().cast(),BytecodeLength:code.len()},..Default::default()};
+    let null_pso:ID3D12PipelineState=unsafe{device.CreateComputePipelineState(&desc)}.unwrap();
+    unsafe{std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);}
+    let (output,data)=h.shared_buffer(256).unwrap();
+    let list=h.new_list().unwrap();
+    list.keep_descriptor_heap(&heap);list.keep(&output);list.keep(&null_root);list.keep(&null_pso);
+    unsafe{
+        std::ptr::write_bytes(data,0xee,256);
+        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.list.SetComputeRootSignature(&null_root);
+        list.list.SetPipelineState(&null_pso);
+        list.list.SetComputeRootDescriptorTable(0,heap.gpu_handle(first).unwrap());
+        list.list.SetComputeRootDescriptorTable(1,heap.gpu_handle(first+1).unwrap());
+        list.list.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
+        list.list.Dispatch(1,1,1);
+        list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)]);
+    }
+    list.close();h.execute_sync_internal(&list);
+    assert_eq!(unsafe{std::slice::from_raw_parts(data.cast::<u32>(),3)},[0,0,0x46000001]);
+    heap.release(heap.id(),first,2);
+    assert!(heap.failed_guest_indices().is_empty());
+    assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+    println!("PASS46_CONSTANT_WINDOWS_GPU published=4096 failed=0 translated_values={tested} texture_nulls=2 no_extra_backing=true");
+}
+
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="native GTX replay of empty placed records from Pass 46"]
+fn native_empty_placed_records_do_not_poison_heap_or_streaming() {
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    assert_eq!(crate::device::enable_pc_capabilities(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_queue_profile(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_native_resources(),crate::object::S_OK);
+    probe_view_limit();
+    assert!(scarlett_shader::emit::native_view_extents());
+    let h=host().unwrap();
+    let device=&h.device;
+    #[repr(C)] struct HeapInput{desc:[u32;4],placement:[u64;2]}
+    let input=HeapInput{desc:[0,1_245_184,1,0],placement:[0,0]};
+    let iid=crate::object::guid(0x8efb471d,0x616c,0x4f49,[0x90,0xf7,0x12,0x7b,0xb7,0x63,0xfa,0x51]);
+    let mut title=std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(),(&raw const input.desc).cast(),&iid,&mut title),crate::object::S_OK);
+    let guest=crate::descriptor::heap(title);
+    let heap=guest.host_lease().unwrap();
+    assert!(heap.is_virtualized());
+    let before=PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed);
+    let copies_before=crate::shadow::OWN_MADE.load(Ordering::Relaxed);
+    let texture=|format:u32|{
+        View::Placed(false,[3,13,0,0,512,0,256,458753,format,1,0,261,3145728,32764],
+            [format,4,5768,0,0,15,0,0,0,0,0,0,0,0,0,3])
+    };
+    let buffer=View::Placed(true,[1,13,0,0,0,0,1,65537,0,1,0,1,131076,32764],
+        [0,1,0,0,0,16,0,0,0,32764,1084210816,0,0,0,0,13]);
+    // Exact address-zero, positive-size raw SRV from the world log.
+    let unbacked=View::Placed(false,[1,0,0,0,288,0,1,65537,0,1,0,1,0,0],
+        [39,1,5768,0,0,0,72,0,1,0,0,0,22,0,0,0]);
+    let start=900000;
+    let began=std::time::Instant::now();
+    for i in 0..4096u32 {
+        let v=match i%3 {
+            0=>texture([72,78,80,83,98,99][(i/3) as usize%6]),
+            1=>buffer.clone(),
+            _=>unbacked.clone(),
+        };
+        assert!(empty_placed_view(&v).is_some());
+        assert!(!is_texture_view(&v));
+        assert!(buffer_copy(&v).is_none());
+        let index=start+i;
+        let handle=guest.handle(index).unwrap();
+        crate::descriptor::record(handle,v);
+        assert!(heap.mirror(index,handle,true).is_some(),"placed placeholder {index}");
+        assert!(heap.kept_guest(index).is_none(),"no backing allocation");
+    }
+    let mapping=heap.guest_mapping().expect("all real descriptors remain eligible for binding");
+    assert!(heap.failed_guest_indices().is_empty());
+    assert!(heap.buffer_slots().is_empty());
+    assert!(heap.texture_slots_all_due(u64::MAX).is_empty());
+    assert_eq!(PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),before);
+    assert_eq!(crate::shadow::OWN_MADE.load(Ordering::Relaxed),copies_before);
+    let list=h.new_list().unwrap();
+    for _ in 0..65536 {heap.retry_failed_guests(guest,&list);}
+    assert!(std::sync::Arc::ptr_eq(&mapping,&heap.guest_mapping().unwrap()));
+    // A real nonempty view must not be reclassified just because it has
+    // the same shape as a placeholder or has a misaligned address.
+    let mut actual=texture(98);
+    if let View::Placed(_,_,ref mut d)=actual{d[10]=0x10000;}
+    assert!(empty_placed_view(&actual).is_none());
+    assert!(is_texture_view(&actual));
+    let mut real_buffer=buffer.clone();
+    if let View::Placed(_,ref mut r,_)=real_buffer{r[4]=64;}
+    assert!(empty_placed_view(&real_buffer).is_none());
+    let mut invalid_nonzero=unbacked.clone();
+    if let View::Placed(_,_,ref mut d)=invalid_nonzero{d[10]=7;d[11]=13;}
+    assert!(empty_placed_view(&invalid_nonzero).is_none());
+    // A real descriptor at the same slot must replace the null when
+    // backing becomes available. The old snapshot remains valid.
+    let memory=crate::upload::PendingReserve::new(65536).unwrap();
+    let addr=memory.address() as u64;
+    let owner=addr as usize;
+    crate::shadow::register(owner,addr,65536);
+    let mut backed=unbacked.clone();
+    if let View::Placed(_,_,ref mut d)=backed{d[10]=addr as u32;d[11]=(addr>>32) as u32;}
+    assert!(empty_placed_view(&backed).is_none());
+    let slot=start+2;let handle=guest.handle(slot).unwrap();
+    crate::descriptor::record(handle,backed);
+    assert!(heap.mirror(slot,handle,true).is_some());
+    assert!(heap.kept_guest(slot).is_some());
+    assert!(heap.failed_guest_indices().is_empty());
+    assert!(!std::sync::Arc::ptr_eq(&mapping,&heap.guest_mapping().unwrap()));
+    crate::descriptor::record(handle,unbacked.clone());
+    assert!(heap.mirror(slot,handle,true).is_some());
+    crate::shadow::unregister(owner,addr);
+    // Use the exact BC7 SRV and structured UAV forms in a physical dispatch.
+    // The structured null uses the native RAW representation and zero
+    // logical extent, as do the title's translated shaders.
+    let first=heap.dynamic(2).unwrap();
+    assert!(heap.make_at(first,&texture(98)));
+    assert!(heap.make_at(first+1,&buffer));
+    let code=crate::host::compile(r#"
+Texture2D<float4> src:register(t0);
+SamplerState samp:register(s0);
+RWByteAddressBuffer dst:register(u0);
+RWByteAddressBuffer result:register(u1);
+[RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), StaticSampler(s0)")]
+[numthreads(1,1,1)] void main() {
+    result.Store4(0,asuint(src.SampleLevel(samp,float2(0.5,0.5),0)));
+    dst.Store(0,0x12345678);
+    DeviceMemoryBarrier();
+    result.Store(16,dst.Load(0));
+    result.Store(20,0x47000001);
+}
+"#,windows::core::s!("main"),windows::core::s!("cs_5_1")).unwrap();
+    let root:ID3D12RootSignature=unsafe{device.CreateRootSignature(0,&code)}.unwrap();
+    let mut desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+        pRootSignature:std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.as_ptr().cast(),BytecodeLength:code.len()},..Default::default()
+    };
+    let pso:ID3D12PipelineState=unsafe{device.CreateComputePipelineState(&desc)}.unwrap();
+    unsafe{std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);}
+    let (output,data)=h.shared_buffer(256).unwrap();
+    list.keep_descriptor_heap(&heap);
+    list.keep(&output);list.keep(&root);list.keep(&pso);
+    unsafe {
+        std::ptr::write_bytes(data,0xee,256);
+        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.list.SetComputeRootSignature(&root);
+        list.list.SetPipelineState(&pso);
+        list.list.SetComputeRootDescriptorTable(0,heap.gpu_handle(first).unwrap());
+        list.list.SetComputeRootDescriptorTable(1,heap.gpu_handle(first+1).unwrap());
+        list.list.SetComputeRootUnorderedAccessView(2,output.GetGPUVirtualAddress());
+        list.list.Dispatch(1,1,1);
+        list.list.ResourceBarrier(&[crate::host::transition(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)]);
+    }
+    list.close();h.execute_sync_internal(&list);
+    assert_eq!(unsafe{std::slice::from_raw_parts(data.cast::<u32>(),6)},[0,0,0,0,0,0x47000001]);
+    heap.release(heap.id(),first,2);
+    assert!(unsafe{device.GetDeviceRemovedReason()}.is_ok());
+    println!("PASS47_EMPTY_PLACED_GPU published=4096 failed=0 stream_queue=0 buffer_queue=0 retry_binds=65536 same_mapping=true no_backing=true gpu_readback=true elapsed_ms={}",began.elapsed().as_millis());
+}

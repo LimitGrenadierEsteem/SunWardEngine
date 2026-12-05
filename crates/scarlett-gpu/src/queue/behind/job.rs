@@ -278,6 +278,8 @@ impl Work for Job {
                 crate::capture::op(queue, || {
                     format!("RUN submission of {} lists (its thread's)", order.len())
                 });
+                #[cfg(feature = "diagnostics")]
+                for &i in &order{lists[i].host().trace_value_writes("worker_issue",queue);}
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
@@ -294,6 +296,8 @@ impl Work for Job {
                         order.len()
                     )
                 });
+                #[cfg(feature = "diagnostics")]
+                for &i in &order{lists[i].host().trace_value_writes("worker_issue",queue);}
                 match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),

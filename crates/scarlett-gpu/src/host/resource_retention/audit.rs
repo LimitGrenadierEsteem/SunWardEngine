@@ -86,6 +86,8 @@ pub(in crate::host) fn audit_main_submission(
             {
                 resources.push(r.clone());
             }
+            resources.extend(list.mesh_scratch.lock().unwrap_or_else(|e|e.into_inner())
+                .iter().flatten().map(|(r,_)|r.clone()));
             resources.extend(
                 list.batch_args
                     .lock()

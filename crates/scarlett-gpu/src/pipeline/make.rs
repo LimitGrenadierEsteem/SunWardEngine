@@ -286,6 +286,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+        if p.scene_input && p.made.get().is_none() {
+            tracing::error!(shaders = ?p.shaders, key = %p.key,
+                "critical scene PSO deadline expired; lighting producer not ready");
+        }
     }
     p.made.get()?.as_ref()
 }

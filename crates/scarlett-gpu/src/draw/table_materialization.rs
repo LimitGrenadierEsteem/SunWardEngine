@@ -156,12 +156,18 @@ impl State {
             };
             match view {
                 Some(View::Constant(address, size)) => {
-                    if size == 0 {
-                        // Explicit empty CBVs need neither an upload allocation nor a read.
-                        if !host.make_at(index, &View::Constant(address, 0)) {
+                    if size == 0 || (address == 0 && crate::resource::pc_native_profile::enabled()) {
+                        // Explicit empty/unbacked CBVs need neither an upload allocation nor a read.
+                        if !host.make_at(index, &View::Constant(0, 0)) {
                             return false;
                         }
                         continue;
+                    }
+                    // Never queue a CPU copy from an invalid native CBV address.
+                    if crate::resource::pc_native_profile::enabled()
+                        && !crate::descriptor::host::native_view_address(address, u64::from(size))
+                    {
+                        return false;
                     }
                     let reserved = batch_words
                         .and_then(|words| scratch_batch.as_mut()?.take(list, k, words, profile));

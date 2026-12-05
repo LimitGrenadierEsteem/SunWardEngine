@@ -475,6 +475,7 @@ impl<'a> Lower<'a> {
                 _ => return Ok(None),
             }
         }
+        if direct && table && !allow_table { return Err("mixed direct heap and table scalar descriptors"); }
         if !direct && (!table || !allow_table) { return Ok(None); }
         let slot = match src {
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -1156,7 +1157,12 @@ impl<'a> Lower<'a> {
     /// As [`Self::slot_stride`], with a constant buffer view's mark
     /// ([`super::super::shader::SLOT_CONSTANTS`]) kept.
     pub(super) fn slot_entry(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src, false)?;
+        let word = if let Some((slot,srv))=self.native_metadata_slot(src,false)? {
+            let two=self.s.m.i32(2);
+            let at=self.s.m.bin(self.cur,Bin::Shl,slot,two);
+            let h=self.s.root_srv_handle(srv);
+            Some(self.raw_dwords(h,at,1)[0])
+        } else { self.slot_word(src,false)? };
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)

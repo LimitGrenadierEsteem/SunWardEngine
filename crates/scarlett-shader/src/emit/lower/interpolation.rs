@@ -287,18 +287,21 @@ impl<'a> Lower<'a> {
             use super::super::barycentric_compat::{V1,V2,next_row};
             let original=self.s.inputs[id].clone();
             let at=if k==0{id}else{
-                let name=format!("{}{}",if k==1{V1}else{V2},original.name);
+                // Only transport the channel actually read. Copying an
+                // entire float4 for a single attributeAtVertex is what
+                // pushes large material signatures past 32 registers.
+                let name=format!("{}{col}_{}",if k==1{V1}else{V2},original.name);
                 match self.s.inputs.iter().position(|e|e.name==name&&e.index==original.index){
                     Some(at)=>at,
                     None=>{
                         let row=next_row(&self.s.inputs);
-                        self.s.inputs.push(SigElement{name,kind:0,interp:1,row:Some(row),col:0,usage:0,..original});
+                        self.s.inputs.push(SigElement{name,kind:0,interp:1,row:Some(row),col:0,cols:1,usage:0,half:false,..original});
                         self.s.inputs.len()-1
                     }
                 }
             };
             self.s.inputs[at].interp=1;
-            let Val::I32(bits)=self.load_any_input(at,col) else{unreachable!()};
+            let Val::I32(bits)=self.load_any_input(at,if k==0{col}else{0}) else{unreachable!()};
             return self.s.m.cast(self.s.entry,Cast::Bitcast,bits,self.s.t.f32);
         }
         let e = &mut self.s.inputs[id];

@@ -95,6 +95,8 @@ impl ValueWait {
                 tracing::warn!(address = format_args!("{:#x}", self.address),
                     comparison = self.comparison, reference = self.reference, observed = ?observed,
                     wide = self.wide, elapsed_ms = elapsed, "GPU location wait remains blocked");
+                #[cfg(feature = "diagnostics")]
+                crate::list::value_trace::report(self.address as usize,bytes,self.reference);
             }
         } else if !ready {
             if entries.len() == 64 {

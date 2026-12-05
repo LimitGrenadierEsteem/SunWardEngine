@@ -2,22 +2,29 @@
 use super::*;
 mod budget;
 mod indirect;
+pub(super) mod direct;
 pub(super) mod retired;
 #[cfg(all(test, feature = "diagnostics"))]
 #[path = "scratch_allocator/tests.rs"]
 mod scratch_tests;
 
 impl HostList {
-    /// Private DEFAULT scratch, never aliases a title allocation. The slot
-    /// is exclusive to its list and all mesh operations leave COMMON.
+    /// Private DEFAULT scratch, never aliases a title allocation.
+    /// On the native DIRECT queue, each use starts and ends COMMON and
+    /// different recordings can retain the same queue-owned generation.
     pub(crate) fn mesh_scratch_buffer(&self, plan: bool, bytes: u64) -> Option<ID3D12Resource> {
         let size = bytes.max(64 << 10).checked_next_power_of_two()?;
         let mut slots = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
         let slot = &mut slots[usize::from(plan)];
         if let Some((b,n)) = slot.as_ref() && *n >= size { return Some(b.clone()); }
-        let resource = retired::take_mesh(size).or_else(|| host()?.uav_buffer(size))?;
-        name(&resource, || format!("PC mesh {} {size:#x}",if plan {"plan"} else {"geometry"}));
-        if let Some((old,_)) = slot.replace((resource.clone(),size)) {
+        let (resource,cap)=if direct::enabled(){
+            direct::take(self,if plan{direct::Class::Plan}else{direct::Class::Geometry},size)?
+        }else{
+            let resource=retired::take_mesh(size).or_else(||host()?.uav_buffer(size))?;
+            name(&resource, || format!("PC mesh {} {size:#x}",if plan {"plan"} else {"geometry"}));
+            (resource,size)
+        };
+        if let Some((old,_)) = slot.replace((resource.clone(),cap)) {
             self.keep(&old);
         }
         Some(resource)

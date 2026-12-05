@@ -44,6 +44,10 @@ fn texture_read_trace_is_bounded_after_warmup() {
 }
 
 pub(super) fn readable_resolved(list: &HostList, kind: ResourceType, view: &View, first: u32) {
+    // Explicit null SRV/UAVs name no resource to refresh or transition.
+    if matches!(view, View::Shader(0, _) | View::Unordered(0, 0, _)) || crate::descriptor::host::empty_placed_view(view).is_some() {
+        return;
+    }
     const UNORDERED_ACCESS: u32 = 0x8;
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.

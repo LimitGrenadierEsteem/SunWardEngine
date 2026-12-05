@@ -482,6 +482,48 @@ fn pages_mapped_again_hold_what_they_held() {
 }
 
 #[test]
+fn pc_identical_remaps_preserve_windows_and_skip_gpu_writer() {
+    let pages = allocate(3);
+    let a = PcVirtualAlloc(std::ptr::null_mut(), 3 * PAGE,
+        MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+    assert!(!a.is_null());
+    assert_eq!(PcMapPhysicalPages(a, 3, pages.as_ptr()), a);
+    unsafe {
+        a.cast::<u8>().write(0x43);
+        a.wrapping_byte_add(PAGE).cast::<u8>().write(0x52);
+        a.wrapping_byte_add(2 * PAGE).cast::<u8>().write(0x63);
+    }
+    let start = a as usize;
+    let ids = pages.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A real remapping must acquire the writer and would block here.
+    // Avoid hanging the test on regression: drop the reader before join.
+    let reading = scarlett_gpu::title_memory_reading();
+    let worker = std::thread::spawn(move || {
+        let a = start as *mut c_void;
+        let second = a.wrapping_byte_add(PAGE);
+        let same = PcMapPhysicalPages(a, 3, ids.as_ptr()) == a
+            && PcMapPhysicalPages(second, 1, ids[1..].as_ptr()) == second
+            && PcMapPhysicalPagesScatter(&second, 1, ids[1..].as_ptr()) != 0
+            && map_alias(second as u64, second as u64, PAGE as u64);
+        tx.send(same).unwrap();
+    });
+    let completed = rx.recv_timeout(std::time::Duration::from_secs(3));
+    drop(reading);
+    worker.join().unwrap();
+    assert_eq!(completed, Ok(true));
+    assert_eq!(physical().views.get(&start).map(|v| v.0), Some(3 * PAGE));
+    assert_eq!(unsafe { a.wrapping_byte_add(PAGE).cast::<u8>().read() }, 0x52);
+    // A changed identity is NOT skipped, even when it belongs to the same section.
+    let second = a.wrapping_byte_add(PAGE);
+    assert_eq!(PcMapPhysicalPagesScatter(&second, 1, pages.as_ptr()), 1);
+    assert_eq!(unsafe { second.cast::<u8>().read() }, 0x43);
+    assert_eq!(unsafe { a.wrapping_byte_add(2 * PAGE).cast::<u8>().read() }, 0x63);
+    assert_eq!(PcMapPhysicalPages(a, 3, std::ptr::null()), a);
+    assert_eq!(PcFreePhysicalPages(3, pages.as_ptr()), 1);
+}
+
+#[test]
 fn mapping_no_pages_changes_nothing() {
     let pages = allocate(2);
     let a = PcVirtualAlloc(

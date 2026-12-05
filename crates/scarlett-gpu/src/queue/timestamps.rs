@@ -39,6 +39,10 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if matches!(self,Written::Value(_)){
+            crate::list::value_trace::record("publish",at as usize,value,bytes,0,0);
+        }
     }
 }
 

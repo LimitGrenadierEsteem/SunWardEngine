@@ -17,7 +17,9 @@ use super::*;
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let pressure = crate::residency::shared_tight() || crate::residency::commit_tight();
+    let native = crate::resource::pc_native_profile::unified_memory() == Some(false);
+    let pressure = crate::residency::shared_tight() || crate::residency::commit_tight()
+        || (native && crate::pool::local_pressure());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -31,6 +33,10 @@ pub(crate) fn let_go_idle() {
             Arc::strong_count(s) == 1
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
+                // Native local copies can still own GPU-to-CPU writebacks.
+                // Do not reclaim one whose pending-write set is nonempty.
+                && (!native || (s.pending.try_lock().is_ok_and(|p| p.is_empty())
+                    && s.card.as_ref().is_none_or(|c| c.dirty.try_lock().is_ok_and(|p| p.is_empty()))))
         })
         .map(|(_, s)| s)
         .collect()

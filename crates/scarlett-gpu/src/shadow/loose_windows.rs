@@ -144,13 +144,18 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Opt
         COMPACT_INPUT_STATS[2].fetch_add(normal.1, Ordering::Relaxed);
         COMPACT_INPUT_STATS[3].fetch_add(len, Ordering::Relaxed);
     }
-    if crate::resource::pc_native_profile::unified_memory() == Some(false) {
-        let shadow = native_local_shadow(start, len, len, true, None)?;
+    if crate::resource::pc_native_profile::unified_memory() == Some(false)
+        && let Some(shadow) = native_local_window_shadow(start, len, len)
+    {
         publish_address_copy(&shadow);
         note(&shadow);
         publish_window(&mut map, start, len, &shadow);
         return Some(shadow);
     }
+    // Local DEFAULT mirrors are intentionally bounded. When the sampled
+    // VRAM budget or the window cap is exhausted, continue below through
+    // GPU_UPLOAD/shared-memory fallback instead of failing world streaming.
+
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::inplace::place_for(start, len, true) {

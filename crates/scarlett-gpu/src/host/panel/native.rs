@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static GAME: AtomicUsize = AtomicUsize::new(0);
@@ -41,7 +41,6 @@ static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 struct Snapshot {
     readings: canvas::Readings,
     graph: Option<super::Graph>,
-    cpu: VecDeque<f32>,
     sampled: Option<Instant>,
 }
 static LATEST: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -158,7 +157,6 @@ fn sample_loop() {
         let snapshot = Snapshot {
             readings: meter.readings.clone(),
             graph: Some(meter.history.graph()),
-            cpu: meter.cpu.clone(),
             sampled: Some(now),
         };
         if let Ok(mut dest) = LATEST.try_lock() {
@@ -173,9 +171,8 @@ struct Meter {
     frames: u64,
     history: History,
     window: telemetry::Window,
-    cpu: VecDeque<f32>,
     readings: canvas::Readings,
-    cores: usize,
+    cpu_meter: super::cpu::Meter,
     batch: VecDeque<(Instant, f32)>,
 }
 impl Meter {
@@ -186,9 +183,8 @@ impl Meter {
             frames: FRAMES.load(Ordering::Acquire),
             history: History::new(),
             window: telemetry::Window::new(),
-            cpu: VecDeque::with_capacity(32),
             readings: canvas::Readings::default(),
-            cores: std::thread::available_parallelism().map_or(1, usize::from),
+            cpu_meter: super::cpu::Meter::new(),
             batch: VecDeque::with_capacity(MAX_SAMPLES),
         }
     }
@@ -210,13 +206,8 @@ impl Meter {
         let n = frames.saturating_sub(self.frames) as f64;
         let time = elapsed.as_secs_f64().max(0.001);
         let current = Counters::now();
-        let cpu = (current.cpu.saturating_sub(self.before.cpu) as f64
-            / (time * 1e4 * self.cores as f64))
-            .clamp(0., 100.) as f32;
-        if self.cpu.len() == 32 {
-            self.cpu.pop_front();
-        }
-        self.cpu.push_back(cpu);
+        let cpu_details = self.cpu_meter.sample(now);
+        let cpu = cpu_details.game;
         let gpu = GPU
             .try_lock()
             .ok()
@@ -239,7 +230,8 @@ impl Meter {
             } else {
                 0
             },
-            cpu: Some(cpu),
+            cpu,
+            cpu_details,
             gpu: if fresh { gpu.percent } else { None },
             ram: telemetry::ram(),
             vram: if fresh { gpu.memory } else { None },
@@ -370,7 +362,12 @@ fn window_loop() {
             let mut foreground_pid = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
             if down && !f1_down && foreground_pid == std::process::id() {
-                super::toggle();
+                if GetAsyncKeyState(VK_SHIFT as i32) < 0 {
+                    super::cycle_view();
+                    super::shown().store(true, Ordering::Relaxed);
+                } else {
+                    super::toggle();
+                }
             }
             f1_down = down;
             // Input and eligibility are evaluated before the idle paint throttle.
@@ -384,10 +381,10 @@ fn window_loop() {
                 bottom: rect.bottom,
             };
             let monitor_eligible = game_visible && monitor_client.has_space();
-            if monitor_next_options != monitor_options || !monitor_eligible {
+            if monitor_next_options.dock != monitor_options.dock || !monitor_eligible {
                 monitor_slide.reset(false, monitor_now_ms);
-                monitor_options = monitor_next_options;
             }
+            monitor_options = monitor_next_options;
             if monitor_eligible {
                 monitor_slide.set_target(super::shown().load(Ordering::Relaxed), monitor_now_ms);
             }
@@ -449,6 +446,9 @@ fn window_loop() {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                 {
                     reading.cpu = None;
+                    reading.fps = None;
+                    reading.rates = None;
+                    reading.cpu_details = Default::default();
                     reading.ram = None;
                     reading.gpu = None;
                     reading.vram = None;
@@ -466,7 +466,6 @@ fn window_loop() {
                 let pixels = canvas.render_with_options(
                     &reading,
                     snapshot.graph.as_ref().unwrap_or(&empty_graph),
-                    &snapshot.cpu,
                     monitor_options.detail,
                 );
                 let mut info = BITMAPINFO::default();

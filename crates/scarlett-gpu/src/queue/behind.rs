@@ -294,6 +294,14 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
             jobs.push(Job::Run(queue, taken, order));
         }
     }
+    #[cfg(feature = "diagnostics")]
+    for job in &jobs{
+        if let Job::Run(queue,taken,order)=job{
+            for &i in order{
+                taken[i].host().trace_value_writes("queued",*queue);
+            }
+        }
+    }
     jobs
 }
 

@@ -58,7 +58,11 @@ pub(super) fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
-        if crate::resource::pc_native_profile::enabled() && crate::residency::upload_refused() {
+        // A speculative texture allocation failure starts an upload
+        // cooldown, not a ban on mandatory render targets/depth/UAVs.
+        // Those owners must still go through their real local admission.
+        if crate::resource::pc_native_profile::enabled()
+            && fills(&r.desc) && crate::residency::upload_refused() {
             return None;
         }
         // A reuse-funded pass cannot replace a backing that changed after
@@ -215,4 +219,64 @@ pub(super) fn hosted(this: This, make: bool) -> Option<Made> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
     made_copy(this)
+}
+
+
+#[cfg(all(test,windows,feature="diagnostics"))]
+#[test]
+#[ignore="native discrete GPU local residency and mandatory world target acceptance"]
+fn native_world_targets_survive_optional_upload_cooldown() {
+    use crate::resource::pc_native_profile::{Domain,domain,unified_memory};
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    let version=std::env::var("SUNWARD_TEST_SDK_VERSION").unwrap().parse().unwrap();
+    let path=std::ffi::CString::new(std::env::var("SUNWARD_TEST_SDK_RELATIVE").unwrap()).unwrap();
+    crate::agility::configure(version,&path).unwrap();
+    scarlett_core::logging::init("info");
+    assert_eq!(crate::device::enable_pc_capabilities(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_queue_profile(),crate::object::S_OK);
+    assert_eq!(crate::device::enable_pc_native_resources(),crate::object::S_OK);
+    assert_eq!(unified_memory(),Some(false));
+    assert!(lazy(),"fixture requires lazy host copies");
+    crate::host::pc_local_residency_probe().expect("real local admission, Evict, restore and readback");
+    let host=crate::host::host().unwrap();
+    let [budget,usage]=host.local_video_memory().unwrap();
+    let projected=native_texture_pressure_usage(budget,usage).unwrap();
+    assert!(projected>=usage);
+    assert!(!room(Some([budget,budget,0,0])),"native reserve cannot be bypassed by legacy floor");
+    let bytes=crate::upload::PendingReserve::new(4<<20).unwrap();
+    struct Title(This);
+    impl Drop for Title {
+        fn drop(&mut self) {
+            crate::object::slot::<extern "system" fn(This)->u32>(self.0,0x10)(self.0);
+        }
+    }
+    let create=|offset, flags, format, width, height| {
+        let d=ResourceDesc {dimension:3,alignment:0,width,height,
+            depth_or_array_size:1,mip_levels:1,format,sample_count:1,sample_quality:0,layout:0,flags};
+        let mut out=std::ptr::null();
+        assert_eq!(create_at_address(std::ptr::null(),bytes.address() as u64+offset,&d,0,
+            std::ptr::null(),&RESOURCE_IIDS[0],&mut out),S_OK);
+        assert!(made_copy(out).is_none());
+        Title(out)
+    };
+    let optional=create(0,0,28,64,64);
+    let render_target=create(1<<20,1,28,64,64);
+    // Exact format and dimensions of the first refused UAV in the Pass 47 log.
+    let world_uav=create(2<<20,4,34,320,180);
+    let oom=windows::core::Error::from_hresult(E_OUTOFMEMORY);
+    crate::residency::allocation_error(&oom);
+    assert!(crate::residency::upload_refused());
+    assert!(host_copy(optional.0).is_none(),"speculative copy remains deferred");
+    crate::residency::allocation_error(&oom);
+    let rt=host_copy(render_target.0).expect("mandatory RT is not gated by streaming cooldown");
+    assert_eq!(domain(&rt.texture),Domain::Local);
+    assert!(crate::residency::upload_refused());
+    crate::residency::allocation_error(&oom);
+    let uav=host_copy(world_uav.0).expect("mandatory world UAV can still be admitted");
+    assert_eq!(domain(&uav.texture),Domain::Local);
+    assert!(crate::residency::upload_refused());
+    let d=unsafe{uav.texture.GetDesc()};
+    assert_eq!((d.Width,d.Height,d.Format.0),(320,180,34));
+    assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+    println!("PASS48_WORLD_HEADROOM_GPU real_budget={budget} real_usage={usage} projected_usage={projected} simulated_upload_oom=true optional_deferred=true mandatory_rt=true mandatory_uav=true local_readback=true");
 }

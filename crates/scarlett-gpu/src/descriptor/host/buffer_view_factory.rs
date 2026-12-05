@@ -138,7 +138,7 @@ fn view_backing(owner: Option<usize>, base: u64, width: u64) -> Option<std::sync
     crate::shadow::find(base, width)
 }
 
-fn native_view_address(base: u64, width: u64) -> bool {
+pub(crate) fn native_view_address(base: u64, width: u64) -> bool {
     base >= 0x10000 && width != 0 && base.checked_add(width).is_some()
 }
 
@@ -166,9 +166,11 @@ fn native_descriptor_rejects_low_address_sentinels_before_allocation() {
 pub(crate) fn buffer_copy(
     view: &View,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if empty_placed_view(view).is_some() { return None; }
     if let &View::Constant(address, size) = view {
         let len = u64::from(size.min(64 << 10));
-        if len == 0 {
+        if len == 0 || (crate::resource::pc_native_profile::enabled()
+            && !native_view_address(address, u64::from(size))) {
             return None;
         }
         // Match make_twinned(CBV)'s allocation lookup exactly, while only

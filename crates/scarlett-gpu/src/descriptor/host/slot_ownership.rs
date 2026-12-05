@@ -279,7 +279,9 @@ impl HostHeap {
             .is_some_and(|kept| kept.as_raw() == resource.as_raw())
     }
 
-    pub(super) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+    /// The published physical slot's retained backing. Consumers must already
+    /// own the recording/slot lifetime; this never creates a new resource.
+    pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept
             .get(index as usize)?
             .lock()

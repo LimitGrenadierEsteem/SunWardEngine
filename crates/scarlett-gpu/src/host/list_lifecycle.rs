@@ -236,7 +236,14 @@ impl HostList {
         // The existing reset contract guarantees that every submission
         // has completed. Only closed batches (index reset by batches_common)
         // may transfer to other lists. Do not pool discarded open recordings.
-        if closed {
+        if super::scratch_allocator::direct::enabled(){
+            // The queue's current generation is shared. Never put it in
+            // the private pool, even after this particular list completed.
+            drop(retired_indirect);
+            drop(mesh_scratch);
+            let old=self.indirect_args.lock().unwrap_or_else(|e|e.into_inner()).take();
+            drop(old);
+        }else if closed {
             super::scratch_allocator::retired::give(retired_indirect);
             super::scratch_allocator::retired::give_mesh(mesh_scratch);
         } else {

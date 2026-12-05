@@ -17,6 +17,7 @@ pub(super) struct GuestResidency {
     /// Invalidation failed, so no new GPU mapping may expose this heap.
     blocked: BTreeSet<u32>,
     allocation_failures: u64,
+    retry_gate: RetryGate,
     budget: Arc<SnapshotBudget>,
     arena: Option<Arc<MappingArena>>,
     null_page: Option<Arc<MappingPage>>,
@@ -25,6 +26,62 @@ pub(super) struct GuestResidency {
     middles: Vec<Option<Arc<MappingMiddle>>>,
     dirty_pages: DirtyNodes,
     dirty_middles: DirtyNodes,
+}
+
+/// A permanently unrepresentable record used to trigger a full failed-set
+/// traversal on every bind (including all padded mesh-indirect tiles).
+/// Fresh records are still attempted immediately by mirror. Coalesce only
+/// repeat repair passes; never publish an invalid map or block retirement.
+#[derive(Default)]
+struct RetryGate {
+    active: bool,
+    completed: Option<std::time::Instant>,
+    failed: usize,
+    free: u32,
+}
+impl RetryGate {
+    fn begin(&mut self, now: std::time::Instant, failed: usize, blocked: bool, free: u32) -> bool {
+        if self.active || failed == 0 || (!blocked && free == 0) { return false; }
+        let capacity_recovered = self.free == 0 && free != 0;
+        if !capacity_recovered && failed == self.failed
+            && self.completed.is_some_and(|last| now.saturating_duration_since(last) < std::time::Duration::from_millis(16))
+        { return false; }
+        self.active = true;
+        true
+    }
+    fn finish(&mut self, now: std::time::Instant, failed: usize, free: u32) {
+        self.active=false; self.completed=Some(now); self.failed=failed; self.free=free;
+    }
+}
+
+pub(super) struct RetryRound<'a>(&'a Mutex<GuestResidency>);
+impl Drop for RetryRound<'_> {
+    fn drop(&mut self) {
+        let mut state=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        let failed=state.failed.len();
+        let free=state.slots.free_count();
+        state.retry_gate.finish(std::time::Instant::now(),failed,free);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_gate_coalesces_repeated_binds_without_losing_capacity_recovery() {
+    use std::time::{Instant,Duration};
+    let now=Instant::now();
+    let mut gate=RetryGate::default();
+    assert!(gate.begin(now,772,false,100));
+    assert!(!gate.begin(now,772,false,100));
+    gate.finish(now,772,100);
+    for _ in 0..65536 { assert!(!gate.begin(now,772,false,100)); }
+    assert!(gate.begin(now+Duration::from_millis(16),772,false,100));
+    gate.finish(now,772,0);
+    assert!(!gate.begin(now,772,false,0));
+    assert!(gate.begin(now,772,false,1));
+    gate.finish(now,772,1);
+    assert!(gate.begin(now,773,false,1));
+    gate.finish(now,0,1);
+    assert!(!gate.begin(now,0,false,1));
 }
 
 impl GuestResidency {
@@ -36,6 +93,7 @@ impl GuestResidency {
                 failed: BTreeSet::new(),
                 blocked: BTreeSet::new(),
                 allocation_failures: 0,
+                retry_gate: RetryGate::default(),
                 budget: Arc::new(SnapshotBudget::default()),
                 arena: None,
                 null_page: None,
@@ -225,6 +283,17 @@ impl HostHeap {
     /// Every allocation failure already invalidated its current mapping. Retrying
     /// that whole set cannot publish anything until at least one lease retires.
     /// A blocked invalidation still gets a chance to clear its guest record.
+    pub(super) fn begin_guest_retry(&self) -> Option<RetryRound<'_>> {
+        let residency=self.residency.as_ref()?;
+        let mut state=residency.lock().unwrap_or_else(|e|e.into_inner());
+        let failed=state.failed.len();
+        let blocked=!state.blocked.is_empty();
+        let free=state.slots.free_count();
+        if !state.retry_gate.begin(std::time::Instant::now(),failed,blocked,free) { return None; }
+        drop(state);
+        Some(RetryRound(residency))
+    }
+
     pub(super) fn guest_retry_ready(&self) -> bool {
         self.residency.as_ref().is_some_and(|residency| {
             let state = residency.lock().unwrap_or_else(|e| e.into_inner());

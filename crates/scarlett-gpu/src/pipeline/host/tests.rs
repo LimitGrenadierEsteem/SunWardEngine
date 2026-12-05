@@ -882,5 +882,12 @@ fn native_mesh_raster_direct_and_indirect() {
     run(&lit,true,1,true);
     run(&lit,true,2,true);
     run(&culled,true,2,false);
+    let reused=crate::draw::State::mesh_reused_tiles();
+    if std::env::var_os("SCARLETT_MESH_RASTER_SCRATCH_MIB").is_some_and(|v|v=="1"){
+        if std::env::var_os("SCARLETT_MESH_REUSE_BINDINGS").is_some_and(|v|v=="0"){
+            assert_eq!(reused,0);
+        }else{assert!(reused>0,"multi-tile fixture must actually exercise reuse");}
+    }
+    println!("PASS49_MESH_TILE_BINDINGS reused={reused}");
     println!("PC_MESH_RASTER_INTEGRATION PASS: real host PSOs, direct/indirect execution, count 0/1/2, culling, final target readback");
 }

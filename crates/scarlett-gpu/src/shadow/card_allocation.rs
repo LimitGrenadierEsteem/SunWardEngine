@@ -41,12 +41,28 @@ use reservation::{Reservation, local_mirror_fits, sampled_mirror_fits};
 /// ranges declared as written. A write outside them is seen by later
 /// shaders, as before, and goes back to the title the next time a declared
 /// range holds its piece (before: never).
+fn cards_policy(value: Option<&str>, discrete: bool) -> bool {
+    value.is_none_or(|value| value != "0") && (discrete || value.is_some())
+}
+
 pub(crate) fn cards() -> bool {
-    if crate::resource::pc_native_profile::unified_memory() == Some(false) {
-        return true;
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let value = OVERRIDE.get_or_init(|| std::env::var("SCARLETT_CARD_BUFFERS").ok());
+    cards_policy(value.as_deref(), crate::resource::pc_native_profile::unified_memory() == Some(false))
+}
+
+#[cfg(test)]
+mod card_policy_tests {
+    use super::cards_policy;
+
+    #[test]
+    fn explicit_card_buffer_off_overrides_the_discrete_adapter_default() {
+        assert!(cards_policy(None, true));
+        assert!(!cards_policy(Some("0"), true));
+        assert!(!cards_policy(None, false));
+        assert!(cards_policy(Some("1"), false));
+        assert!(cards_policy(Some("drop"), true));
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SCARLETT_CARD_BUFFERS").is_none_or(|v| v != "0"))
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
@@ -231,7 +247,43 @@ pub(super) fn native_local_shadow(
     window: bool,
     address_local: Option<AddressLocalReservation>,
 ) -> Option<Arc<Shadow>> {
-    native_local_with_source(start, len, size, window, address_local, || {
+    native_local_with_source(start, len, size, window, address_local, u64::MAX, || {
+        let snapshot = CpuSnapshot::new(usize::try_from(size).ok()?)?;
+        let data = snapshot.data();
+        Some((CardSource::Snapshot { _bytes: snapshot }, data))
+    })
+}
+
+/// A local GPU copy for a loose window, admitted only from the adaptive
+/// window budget and while at least one fifth of the sampled VRAM budget
+/// remains. When this returns None the caller must use the shared-memory
+/// path; it must not retry an unbounded DEFAULT allocation.
+pub(crate) fn native_local_window_shadow(
+    start: u64,
+    len: u64,
+    size: u64,
+) -> Option<Arc<Shadow>> {
+    if !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let video_memory = host.local_video_memory();
+    let local_budget = video_memory.map(|[budget, _]| budget);
+    let most = window_card_most(local_budget, host.unified_memory());
+    if most == 0
+        || !sampled_mirror_fits(
+            video_memory,
+            size,
+            80,
+            crate::resource::pc_native_profile::enabled(),
+        )
+    {
+        return None;
+    }
+    native_local_with_source(start, len, size, true, None, most, || {
         let snapshot = CpuSnapshot::new(usize::try_from(size).ok()?)?;
         let data = snapshot.data();
         Some((CardSource::Snapshot { _bytes: snapshot }, data))
@@ -242,7 +294,7 @@ pub(super) fn native_local_shadow(
 /// it is deliberately not backed by a guest address or a CPU snapshot.
 pub(crate) fn native_directory(len: u64) -> Option<Arc<Shadow>> {
     let reservation = AddressLocalReservation::new(len, u64::MAX)?;
-    native_local_with_source(0, len, len, true, Some(reservation), || {
+    native_local_with_source(0, len, len, true, Some(reservation), u64::MAX, || {
         let directory = Directory::new(usize::try_from(len).ok()?)?;
         Some((CardSource::Directory(Mutex::new(directory)), std::ptr::null_mut()))
     })
@@ -252,7 +304,7 @@ pub(crate) fn native_directory(len: u64) -> Option<Arc<Shadow>> {
 /// page input journal uses offsets, never a dense CPU reservation.
 pub(crate) fn native_arena(len: u64) -> Option<Arc<Shadow>> {
     let reservation = AddressLocalReservation::new(len, u64::MAX)?;
-    native_local_with_source(0, len, len, true, Some(reservation), || {
+    native_local_with_source(0, len, len, true, Some(reservation), u64::MAX, || {
         let arena = Arena::new(usize::try_from(len).ok()?)?;
         Some((CardSource::Arena(Mutex::new(arena)), std::ptr::null_mut()))
     })
@@ -264,6 +316,7 @@ fn native_local_with_source(
     size: u64,
     window: bool,
     address_local: Option<AddressLocalReservation>,
+    max_window_bytes: u64,
     make_source: impl FnOnce() -> Option<(CardSource, *mut u8)>,
 ) -> Option<Arc<Shadow>> {
     use crate::resource::pc_native_profile::{Domain, domain, unified_memory};
@@ -277,7 +330,11 @@ fn native_local_with_source(
         return None;
     }
     let counter = if window { &WINDOW_CARD_BYTES } else { &CARD_BYTES[0] };
-    let reservation = Reservation::acquire(counter, size, u64::MAX)?;
+    let reservation = Reservation::acquire(
+        counter,
+        size,
+        if window { max_window_bytes } else { u64::MAX },
+    )?;
     let buffer = host.uav_buffer(size)?;
     if domain(&buffer) != Domain::Local {
         tracing::error!(start, len, "DEFAULT buffer has unexpected native memory domain");
@@ -475,7 +532,23 @@ pub(super) static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
+fn legacy_window_mirror_allowed(unified: Option<bool>) -> bool {
+    // Native discrete windows already attempted the bounded DEFAULT path.
+    // Never allocate a second legacy backing (even with WINDOWS_OWN=1).
+    unified != Some(false)
+}
+
+#[test]
+fn discrete_native_windows_cannot_reenter_legacy_two_sided_allocation() {
+    assert!(!legacy_window_mirror_allowed(Some(false)));
+    assert!(legacy_window_mirror_allowed(Some(true)));
+    assert!(legacy_window_mirror_allowed(None));
+}
+
 pub(super) fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+    if !legacy_window_mirror_allowed(crate::resource::pc_native_profile::unified_memory()) {
+        return None;
+    }
     let there = window_room_for(size);
     if there.is_some() || !windows_own() || !cards() {
         return there;

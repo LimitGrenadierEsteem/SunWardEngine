@@ -134,6 +134,8 @@ pub use bindless_abi::{
 };
 mod guest_null_views;
 mod guest_view_mapping;
+#[cfg(feature="diagnostics")]
+pub use guest_view_mapping::native_constant_heap_probe;
 pub use bitcode::census;
 pub use guest_null_views::{
     GUEST_VIEW_NULL_BANK_ABI, GUEST_VIEW_NULL_BANK_COUNT, GuestNullFormat, GuestNullSpec,

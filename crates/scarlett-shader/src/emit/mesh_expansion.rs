@@ -18,6 +18,8 @@ pub struct MeshAttribute {
     pub interpolation: u8,
     pub components: u8,
     pub written_mask: u8,
+    pub register: Option<u32>,
+    pub column: u8,
     pub offset: u32,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +47,7 @@ impl MeshExpansionLayout {
         let attrs = |v: &[SigElement], base: u32| v.iter().enumerate().map(|(i,e)| MeshAttribute {
             name: e.name.clone(), semantic_index: e.index, kind: e.kind,
             component_type: e.comp, interpolation: e.interp, components: e.cols,
-            written_mask: e.usage, offset: base + i as u32 * 16,
+            written_mask: e.usage, register: e.row, column: e.col, offset: base + i as u32 * 16,
         }).collect();
         Some(Self { vertices, primitives, vertex_stride, primitive_stride,
             primitives_offset, group_bytes, vertex_attributes: attrs(outputs, 0),
@@ -115,6 +117,25 @@ impl MeshExpansionLayout {
         if attrs.iter().any(|(_,a)| !keys.insert((a.name.to_ascii_lowercase(),a.semantic_index))) {
             return Err(unsupported("mesh raster duplicate semantic"));
         }
+        // A conventional VS must preserve the packed vertex signature of
+        // the mesh producer. Splitting TEXCOORD.xyz / TEXCOORD.w into
+        // unrelated registers changes the linkage contract with the PS.
+        let mut rows = [0u8;32];
+        let mut vertex_end=0u32;
+        for a in &self.vertex_attributes {
+            let row=a.register.ok_or_else(||unsupported("mesh raster unassigned vertex register"))?;
+            if row>=32 || u16::from(a.column)+u16::from(a.components)>4 {
+                return Err(unsupported("mesh raster vertex register outside signature"));
+            }
+            let mask=((1u8<<a.components)-1)<<a.column;
+            if rows[row as usize]&mask!=0 {return Err(unsupported("mesh raster overlapping vertex signature"));}
+            rows[row as usize]|=mask;
+            vertex_end=vertex_end.max(row+1);
+        }
+        let mut primitive_row=vertex_end;
+        if vertex_end as usize+self.primitive_attributes.len()>32 {
+            return Err(unsupported("mesh raster primitive signature exceeds register limit"));
+        }
         let mut s = Shader::new(false);
         s.inputs.push(SigElement { name:"SV_VertexID".into(), index:0, kind:1,
             comp:5, interp:0, row:Some(0), col:0, cols:1, usage:1, half:false });
@@ -158,9 +179,12 @@ impl MeshExpansionLayout {
                 || (primitive && a.offset<12) {
                 return Err(unsupported("mesh raster attribute outside its record"));
             }
+            let (row,col)=if primitive {
+                let row=primitive_row;primitive_row+=1;(row,0)
+            } else {(a.register.unwrap(),a.column)};
             s.outputs.push(SigElement {name:a.name.clone(), index:a.semantic_index,
                 kind:a.kind, comp:a.component_type, interp:if primitive {1} else {a.interpolation},
-                row:Some(i as u32), col:0, cols:a.components,
+                row:Some(row), col, cols:a.components,
                 usage:(1u8<<a.components)-1, half:false});
             for col in 0..a.components {
                 let offset=s.m.i32(a.offset+u32::from(col)*4);

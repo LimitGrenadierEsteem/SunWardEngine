@@ -718,6 +718,8 @@ pub(crate) fn take_counts() -> (u64, u64) {
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 mod submission_index;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod value_trace;
 mod value_waits;
 pub(crate) use value_waits::*;
 mod value_writes;

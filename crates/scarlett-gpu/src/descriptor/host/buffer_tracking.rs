@@ -1,6 +1,34 @@
 //! buffer tracking for HostHeap.
 use super::*;
 
+#[inline]
+fn should_invalidate_buffer_snapshot(virtualized: bool, seen: bool, buffer_slot_changed: bool) -> bool {
+    // The stride table and heap sweep contain buffer/CBV slots only. A
+    // texture-only descriptor write cannot invalidate that snapshot.
+    virtualized && !seen && buffer_slot_changed
+}
+
+#[cfg(test)]
+mod buffer_snapshot_tests {
+    use super::should_invalidate_buffer_snapshot;
+
+    #[test]
+    fn texture_only_writes_do_not_restart_the_bindless_buffer_sweep() {
+        assert!(!should_invalidate_buffer_snapshot(true, false, false));
+    }
+
+    #[test]
+    fn buffer_writes_and_buffer_removals_restart_virtualized_snapshots() {
+        assert!(should_invalidate_buffer_snapshot(true, false, true));
+    }
+
+    #[test]
+    fn sweep_observations_and_nonvirtual_heaps_keep_their_existing_policy() {
+        assert!(!should_invalidate_buffer_snapshot(true, true, true));
+        assert!(!should_invalidate_buffer_snapshot(false, false, true));
+    }
+}
+
 impl HostHeap {
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
@@ -43,12 +71,12 @@ impl HostHeap {
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+            Some(View::Placed(false, resource, desc)) if resource[0] != 1 && (desc[10] != 0 || desc[11] != 0) => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
             Some(View::Shader(r, _))
-                if crate::resource::buffer_bytes(*r as crate::object::This).is_none() =>
+                if *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none() =>
             {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -62,7 +90,7 @@ impl HostHeap {
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && (desc[10] != 0 || desc[11] != 0) && !self.tabled_lately(index, crate::frame::current()) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -127,7 +155,8 @@ impl HostHeap {
         }
         // CBVs are buffers too: a bindless shader can load them without any
         // descriptor table ever allocating their per-draw scratch copy.
-        let was = if stride.is_some() || matches!(view, Some(View::Constant(..))) {
+        let was = if view.is_some_and(|v| empty_placed_view(v).is_none())
+            && (stride.is_some() || matches!(view, Some(View::Constant(..)))) {
             self.buffers.put(index);
             true
         } else {
@@ -136,10 +165,11 @@ impl HostHeap {
         if was {
             self.changed.put(index);
         }
-        if !seen && self.is_virtualized() {
-            // A raw/API descriptor write after this frame's first pass must
-            // be prepared again before a later immutable snapshot, including
-            // a second draw in the very same command list.
+        if should_invalidate_buffer_snapshot(self.is_virtualized(), seen, was) {
+            // A buffer/CBV write or removal after this frame's first pass
+            // must be prepared again before a later immutable snapshot,
+            // including a second draw in the same command list. Texture-only
+            // writes do not affect the stride table or the buffer sweep.
             self.buffer_frame.store(u64::MAX, std::sync::atomic::Ordering::Release);
         }
         stale

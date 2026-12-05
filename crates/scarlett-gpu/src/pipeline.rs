@@ -623,6 +623,7 @@ fn stores(program: &scarlett_shader::NativeProgram) -> bool {
         match i.encoding {
             Encoding::Mubuf
             | Encoding::Mtbuf
+            | Encoding::Mimg
             | Encoding::Smem
             | Encoding::Flat
             | Encoding::Global => name.is_none_or(|n| {

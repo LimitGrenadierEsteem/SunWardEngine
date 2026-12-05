@@ -133,6 +133,24 @@ impl<'a> Lower<'a> {
             Some(_) => None,
         };
         if let Some(stride) = picked {
+            // In the native direct-heap ABI, both ordinary RAW buffers
+            // and guest constants use the original allocation's bounded
+            // RAW window. SLOT_CONSTANTS still identifies the logical
+            // constant class, not the physical D3D12 descriptor type.
+            // Legacy heaps retain their separate CBV branch.
+            if super::super::native_view_extents() {
+                let window=self.slot_window(src)?.ok_or("native heap scalar bounds")?;
+                let zero=self.s.m.i32(0);
+                let present=self.s.m.cmp(self.cur,pred::NE,stride,zero);
+                let at=self.begin_guarded(Some(present));
+                let h=self.handle(site,src,false,(11,0))?;
+                let words:Vec<_>=(0..count).map(|k|
+                    (self.bounded_view_load(h,window,addr,4*k,4,false),zero)).collect();
+                for (k,x) in self.end_guarded(at,&words).into_iter().enumerate() {
+                    self.write(inst,Reg::S(code+k as u8),x,None);
+                }
+                return Ok(());
+            }
             let zero = self.s.m.i32(0);
             let constants = self.s.m.i32(super::super::shader::SLOT_CONSTANTS);
             // Neither 0 nor `SLOT_CONSTANTS` (the largest value the stride bits hold).

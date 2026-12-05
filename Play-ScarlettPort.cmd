@@ -4,6 +4,7 @@ if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
   echo Usage: Play-ScarlettPort.cmd pareto-residency 1>&2
   exit /b 2
 )
+if not defined SCARLETT_GAME_DIR if exist "%~dp0..\..\GTA6.exe" set "SCARLETT_GAME_DIR=%~dp0..\.."
 if not defined SCARLETT_GAME_DIR set "SCARLETT_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
 if not exist "%SCARLETT_GAME_DIR%\GTA6.exe" (
   echo Set SCARLETT_GAME_DIR to your own dump folder containing GTA6.exe. 1>&2
