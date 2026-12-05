@@ -1,0 +1,5 @@
+{
+  "fixture": "sunward-extra-loading-v1",
+  "guest": "Guest.exe",
+  "probe": "extra/ExtraProbe.dll"
+}

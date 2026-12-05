@@ -1,0 +1,36 @@
+# Copy to `scarlett.toml` (git-ignored) and point it at YOUR files.
+# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Environment variables (shown below) take precedence over this file.
+# SCARLETT_CONFIG selects a different config file.
+
+[paths]
+# Your own dump of the title.     env: SCARLETT_GAME_DIR
+game_dir = 'D:\scarlett-data\game'
+
+# Derived data. Default: %LOCALAPPDATA%\ScarlettPort\cache.   env: SCARLETT_CACHE_DIR
+# cache_dir = 'D:\scarlett-data\cache'
+
+# What titles save (persistent local storage), kept apart from the cache.
+# Default: %LOCALAPPDATA%\ScarlettPort\data.   env: SCARLETT_DATA_DIR
+# data_dir = 'D:\scarlett-data\data'
+
+# Other Xbox Series titles used to test platform-level code.
+# env: SCARLETT_TEST_TITLES (separated by ';')
+test_titles = []
+
+[logging]
+# CLI --log-level overrides this filter. Without this key, SCARLETT_LOG/RUST_LOG apply.
+# Supported levels: off, error, warn, info, debug, trace; target filters also accepted.
+# level = "warn"
+# Explicit off/error/warn/info: optional profiling disabled.
+# debug: CPU/streaming/guard profiles (slow threshold 10 ms).
+# trace: also GPU timestamp profiles (slow threshold 1 ms).
+# At debug/trace individual SCARLETT_*_PROFILE=0 switches opt out.
+
+# SCARLETT_SLOW_PROFILE_MS: override the slow-event threshold (0 disables).
+# SCARLETT_SLOW_PROFILE_CPU=1: sample thread CPU time in debug; trace enables it by default.
+# SCARLETT_SLOW_PROFILE_CPU=0: disable CPU-time sampling in trace.
+# CPU time is estimated from GetThreadTimes; off_cpu_us is not exclusively lock wait.
+
+# SCARLETT_TEXTURE_READ_TRACE=1 restores every texture-read DEBUG message.
+# Default: first 8 and then every 1024th candidate per thread. Slow events unaffected.
